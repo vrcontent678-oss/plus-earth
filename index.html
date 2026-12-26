@@ -10,17 +10,18 @@
 html,body{margin:0;height:100%;background:#fff;overflow:hidden}
 #view{position:fixed;inset:0;width:100%;height:100%;touch-action:none;outline:0;cursor:grab}
 #view.drag{cursor:grabbing}
-#vr{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);padding:0;border:0;background:none;outline:0;cursor:pointer}
-#vr:disabled{cursor:default}
-#vr canvas{display:block}
+#bar{position:fixed;left:0;right:0;bottom:max(18px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:12px 14px;pointer-events:none}
+#bar button{padding:0;border:0;background:none;outline:0;cursor:pointer;pointer-events:auto;touch-action:manipulation}
+#bar button:disabled{cursor:default;pointer-events:none}
+#bar canvas{display:block;background:#fff}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-@media (min-aspect-ratio:12/10){#vr{left:54%;transform:none;bottom:36px}}
+@media (min-aspect-ratio:12/10){#bar{left:54%;right:12px;bottom:36px;justify-content:flex-start;gap:14px 24px}}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js"}}</script>
 </head>
 <body>
-<canvas id="view" tabindex="0" aria-label="Globe made of plus signs. Drag to spin, click a place to read about it. Arrow keys also spin it."></canvas>
-<button id="vr" disabled aria-label="Checking for a headset"><canvas></canvas></button>
+<canvas id="view" tabindex="0" aria-label="Globe made of plus signs. Drag to spin, click a place to read about it. With Collapse on, sweep across it to break it. Arrow keys also spin it."></canvas>
+<div id="bar"><button id="collapse" aria-label="Collapse"><canvas></canvas></button><button id="vr" disabled aria-label="Checking for a headset"><canvas></canvas></button></div>
 <div id="live" class="sr" aria-live="polite"></div>
 
 <script type="module">
@@ -150,9 +151,10 @@ function wrap(s, max) {
 /* ───────── One shared mesh type: a cloud of pluses ───────── */
 const VERT = `
 attribute vec3 iPos; attribute vec3 iNor; attribute vec3 iCol; attribute float iSize; attribute float iId; attribute float iDelay;
-uniform float uTime, uSel, uShade, uFace; uniform vec3 uAccent; uniform vec4 uPoke[3]; uniform vec4 uRipple;
+uniform float uTime, uSel, uShade, uFace, uCore; uniform vec3 uAccent; uniform vec4 uPoke[3]; uniform vec4 uRipple;
 varying vec3 vCol;
 void main(){
+  vCol = vec3(1.);
   vec3 n = normalize(iNor);
   vec3 r = cross(vec3(0.,1.,0.), n); float l = length(r);
   r = l < 1e-3 ? vec3(1.,0.,0.) : r / l;
@@ -160,7 +162,9 @@ void main(){
   float size = iSize * smoothstep(iDelay, iDelay + .25, uTime), lift = 0.;
   vec3 col = iCol;
   float sel = step(abs(iId - uSel), .25);
-  if (uShade > 0.) {
+  bool loose = iDelay < -1.5;                      // knocked off by Collapse
+  if (iId > 4999.) size *= uCore;
+  if (uShade > 0. && !loose) {
     for (int i = 0; i < 3; i++) {
       float w = uPoke[i].w * smoothstep(.3, 0., distance(iPos, uPoke[i].xyz));
       size *= 1. + .7 * w; lift += .035 * w;
@@ -176,6 +180,8 @@ void main(){
   else mv = modelViewMatrix * vec4(iPos + n * lift + (r * position.x + u * position.y) * size, 1.);
   if (uShade > 0.) {
     float f = dot(normalize(normalMatrix * n), normalize(-mv.xyz));
+    if (loose) f = abs(f);
+    else if (f < 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }   // hide the far side
     col = mix(vec3(1.), col, mix(.45, 1., smoothstep(0., .55, f)));
   }
   vCol = col;
@@ -196,7 +202,8 @@ class Pluses extends THREE.Mesh {
     for (const [k, n] of [['iPos',3],['iNor',3],['iCol',3],['iSize',1],['iId',1],['iDelay',1]])
       g.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(max * n), n));
     g.instanceCount = 0;
-    super(g, new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: FRAG, uniforms: {
+    super(g, new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: FRAG, side: shade ? THREE.DoubleSide : THREE.FrontSide, uniforms: {
+      uCore: { value: 0 },
       uTime: { value: 99 }, uSel: { value: -1 }, uShade: { value: shade }, uFace: { value: face },
       uAccent: { value: new THREE.Vector3(...LIN.accent) },
       uPoke: { value: [0,1,2].map(() => new THREE.Vector4()) }, uRipple: { value: new THREE.Vector4(0,1,0,9) } } }));
@@ -236,7 +243,8 @@ const dirOf = (lat, lon) => V(Math.cos(lat*RAD)*Math.sin(lon*RAD), Math.sin(lat*
 /* Globe: one plus per degree */
 const rowStart = [], rowLen = [], ids = [];
 for (const t of DATA.g.split(' ')) { const [a, b] = t.split('.'); for (let n = b ? parseInt(b, 36) : 1; n--;) ids.push(parseInt(a, 36)); }
-const earth = new Pluses(ids.length + PLACES.length * 2, { shade: 1 });
+const CORE = 2600;                                              // glowing core, only seen in Collapse
+const earth = new Pluses(ids.length + PLACES.length * 2 + CORE, { shade: 1 });
 const count = {}, firstDir = {};
 for (let r = 0, i = 0; r < 180; r++) {
   const lat = r - 89.5, n = Math.max(1, Math.round(360 * Math.cos(lat * RAD)));
@@ -253,10 +261,15 @@ placeDir.forEach((d, i) => {
   earth.add(d.x*1.03, d.y*1.03, d.z*1.03, d.x, d.y, d.z, .009, LIN.accent, MARK + i);
   earth.add(d.x*1.055, d.y*1.055, d.z*1.055, d.x, d.y, d.z, .021, LIN.accent, MARK + i);
 });
+for (let i = 0; i < CORE; i++) {
+  const y = 1 - (i + .5) / CORE * 2, q = Math.sqrt(1 - y * y), a = i * 2.399963, x = Math.cos(a) * q, z = Math.sin(a) * q;
+  earth.add(x*.55, y*.55, z*.55, x, y, z, .017, LIN.accent, 5000);
+}
 earth.done(); globe.add(earth);
 
 const ring = new Pluses(28); globe.add(ring); ring.visible = false;
 const panel = new Pluses(9000); rig.add(panel);
+const xrBtn = new Pluses(700); rig.add(xrBtn); xrBtn.visible = false;
 const hands = new Pluses(3600); scene.add(hands);
 const rays = new Pluses(80, { face: 1 }); scene.add(rays);
 
@@ -303,6 +316,7 @@ function describe(id, d) {
     ['Area', area ? `${Math.round(area).toLocaleString('en-US')} sq km` : ''], ['Speaks', lang], ['Money', money], ['Tapped', coords(lat, lon)],
   ].filter(r => r[1]) };
 }
+const XR_HELP = { title: 'Plus Earth', sub: 'Swipe the globe to spin it.', text: 'Tap a place with your index finger. You can also pinch and drag, or pinch with both hands to resize.', rows: [] };
 let info = HELP, panelSpec = { width: 180, px: .002, x: 0, y: 0, z: 0, up: false };
 function drawPanel(animate = true) {
   const { width, px, up } = panelSpec, L = [];     // lines: [text, x, scale, colour, advance]
@@ -331,15 +345,6 @@ function drawPanel(animate = true) {
   panel.u.uTime.value = animate ? 0 : 99;
   return height * px;
 }
-let audio;
-function tick() {
-  if (!audio) return;
-  const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
-  o.frequency.setValueAtTime(1500, t); o.frequency.exponentialRampToValueAtTime(700, t + .05);
-  g.gain.setValueAtTime(.12, t); g.gain.exponentialRampToValueAtTime(.001, t + .07);
-  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .08);
-}
-const wakeAudio = () => { try { audio ||= new AudioContext(); audio.resume(); } catch {} };
 let selected = -1;
 function select(d, tolerance) {
   const id = pick(d, tolerance), at = id >= MARK ? placeDir[id - MARK] : tiny.includes(id) ? firstDir[id] : d;
@@ -352,9 +357,176 @@ function select(d, tolerance) {
     ring.add(p.x*1.045, p.y*1.045, p.z*1.045, p.x, p.y, p.z, .0056, LIN.accent);
   }
   ring.done(); ring.visible = true;
-  drawPanel(); tick(); drawButton();
+  drawPanel();
   live.textContent = [info.title, info.sub, info.text, ...info.rows.map(r => r.join(': '))].filter(Boolean).join('. ');
 }
+
+/* ───────── Collapse: knock the globe apart ───────── */
+const GRAVITY = 3, FLOOR = -1.12, FALL_APART = { screen: .25, headset: .14 };   // once this share is gone, the rest comes down by itself
+let mode = 'off', broken = 0, doom = null, rebuildT = 0, shownLeft = 100, beforeInfo = HELP, lastCrack = 0;
+const N = earth.n, SHELL = ids.length, CORE0 = N - CORE, ea = earth.geometry.attributes;
+const P = ea.iPos.array, Q = ea.iNor.array, FREE = ea.iDelay.array, home = P.slice(), homeN = Q.slice(), from = new Float32Array(N * 3), fromN = new Float32Array(N * 3);
+const vel = new Float32Array(N * 3), S = new Uint8Array(N);        // S: 0 in place, 1 flying, 2 lying on the pile
+const G = 80, CELL = .1, PILE = .0009, heap = new Float32Array(G * G), cellOf = new Int32Array(N).fill(-1);
+const up = V(), rt = V(), fw = V(), rnd = a => (Math.random() - .5) * 2 * a;
+let cracks = [];
+function upload() { for (const k of ['iPos', 'iNor', 'iDelay']) ea[k].needsUpdate = true; }
+function knock(i, x, y, z) {
+  if (S[i]) return; const j = i * 3, l = Math.hypot(x, y, z), k = l > 3.5 ? 3.5 / l : 1, o = Math.random() * .5;
+  S[i] = 1; FREE[i] = -2; broken++;
+  vel[j] = x*k + homeN[j]*o + rnd(.35); vel[j+1] = y*k + homeN[j+1]*o + rnd(.35); vel[j+2] = z*k + homeN[j+2]*o + rnd(.35);
+}
+// knock loose every plus still in place within `a` radians of a direction on the surface
+function breakShell(x, y, z, a, v) {
+  const l = Math.hypot(x, y, z) || 1; x /= l; y /= l; z /= l;
+  const c = Math.cos(a), deg = a / RAD, lat = Math.asin(clamp(y, -1, 1)) / RAD, lon = Math.atan2(x, z) / RAD; let hit = 0;
+  const test = i => { const j = i * 3; if (!S[i] && homeN[j]*x + homeN[j+1]*y + homeN[j+2]*z > c) { knock(i, v.x, v.y, v.z); hit++; } };
+  for (let r = Math.max(0, Math.floor(lat - deg + 90)); r <= Math.min(179, Math.floor(lat + deg + 90)); r++) {
+    const n = rowLen[r], mid = Math.floor((lon + 180) / 360 * n), w = Math.min(n >> 1, Math.ceil(deg / 360 * 360 / Math.max(.01, Math.cos((r - 89.5) * RAD)) * n / 360) + 1);
+    for (let k = -w; k <= w; k++) test(rowStart[r] + ((mid + k) % n + n) % n);
+  }
+  for (let i = SHELL; i < CORE0; i++) test(i);
+  return hit;
+}
+function breakCore(p, r, v) {
+  let hit = 0;
+  for (let i = CORE0; i < N; i++) if (!S[i]) { const j = i * 3; if ((home[j]-p.x)**2 + (home[j+1]-p.y)**2 + (home[j+2]-p.z)**2 < r * r) { knock(i, v.x, v.y, v.z); hit++; } }
+  return hit;
+}
+function crackFrom(p, speed) {                       // hard hits send cracks running across the surface
+  const t = performance.now(); if (speed < .8 || t - lastCrack < 110 || cracks.length > 14) return;
+  lastCrack = t;
+  const d = p.clone().normalize(), a = V(rnd(1), rnd(1), rnd(1)).cross(d).normalize();
+  cracks.push({ d, a, life: .3 + Math.min(speed, 5) * .12 });
+}
+let lastHit = V(0, 0, 1);
+function hitWithBall(p, r, v) {                      // a finger joint, in globe units
+  const l = p.length(), speed = v.length(), R2 = r * (1.3 + Math.min(speed, 4) * .25) + .03, gap = Math.abs(l - 1.01);
+  if (gap < R2 && breakShell(p.x, p.y, p.z, Math.sqrt(R2*R2 - gap*gap) + .008, v)) { lastHit.copy(p).normalize(); crackFrom(p, speed); }
+  if (Math.abs(l - .55) < R2) breakCore(p, R2, v);
+}
+function wake(i) { if (S[i] === 2) { S[i] = 1; if (cellOf[i] >= 0) { heap[cellOf[i]] -= PILE; cellOf[i] = -1; } } }
+const balls = [];
+function pushLoose() {                               // hands shove pieces that are already loose
+  if (!balls.length) return;
+  const lo = V(9e9, 9e9, 9e9), hi = V(-9e9, -9e9, -9e9);
+  for (const b of balls) { lo.min(b.p); hi.max(b.p); } lo.subScalar(.12); hi.addScalar(.12);
+  for (let i = 0; i < N; i++) {
+    if (!S[i]) continue; const j = i * 3, x = P[j], y = P[j+1], z = P[j+2];
+    if (x < lo.x || y < lo.y || z < lo.z || x > hi.x || y > hi.y || z > hi.z) continue;
+    for (const b of balls) {
+      const dx = x - b.p.x, dy = y - b.p.y, dz = z - b.p.z, d2 = dx*dx + dy*dy + dz*dz, q = b.r + .012;
+      if (d2 < q * q) {
+        const d = Math.sqrt(d2) || 1e-4, k = 1 / d; wake(i);
+        P[j] = b.p.x + dx*k*q; P[j+1] = b.p.y + dy*k*q; P[j+2] = b.p.z + dz*k*q;
+        vel[j] = b.v.x*.8 + dx*k*.4; vel[j+1] = b.v.y*.8 + dy*k*.4; vel[j+2] = b.v.z*.8 + dz*k*.4; break;
+      }
+    }
+  }
+}
+// a cursor or controller ray: goes through whatever is already broken and hits what is behind it
+const RAY_R = .12;
+function hitWithRay(o, d, mem, dt) {                 // o, d in globe units; mem remembers the last position
+  const near = o.clone().addScaledVector(d, -o.dot(d)), old = mem.q || near; mem.q = near;
+  const v = near.clone().sub(old).divideScalar(dt), speed = v.length();
+  if (speed < .12) return;
+  if (speed > 5) v.multiplyScalar(5 / speed);
+  const push = v.clone().multiplyScalar(.28).addScaledVector(d, .7), steps = Math.min(12, Math.ceil(near.distanceTo(old) / .07));
+  for (let k = 1; k <= steps; k++) {
+    const c = old.clone().lerp(near, k / steps), b2 = c.lengthSq();
+    const at = rr => c.clone().addScaledVector(d, rr * Math.sqrt(Math.max(0, 1 - b2 / rr / rr)));
+    if (b2 > 1.02 * 1.02) continue;
+    const s = Math.sqrt(1 - Math.min(1, b2 / 1.0405)), front = c.clone().addScaledVector(d, -s);
+    if (breakShell(front.x, front.y, front.z, RAY_R, push)) { lastHit.copy(front).normalize(); crackFrom(front, speed); continue; }
+    if (b2 < .3 && breakCore(at(-.55), RAY_R, push)) continue;
+    const back = c.clone().addScaledVector(d, s); breakShell(back.x, back.y, back.z, RAY_R, push);
+  }
+  for (let i = 0; i < N; i++) {                      // sweep loose pieces along
+    if (!S[i]) continue; const j = i * 3, x = P[j], y = P[j+1], z = P[j+2], t = x*d.x + y*d.y + z*d.z;
+    const dx = x - d.x*t - near.x, dy = y - d.y*t - near.y, dz = z - d.z*t - near.z, q = dx*dx + dy*dy + dz*dz;
+    if (q < .0100) { const k = .5 / (Math.sqrt(q) + .02); wake(i); vel[j] += (v.x*.6 + dx*k - vel[j]) * .5; vel[j+1] += (v.y*.6 + dy*k + .3 - vel[j+1]) * .5; vel[j+2] += (v.z*.6 + dz*k - vel[j+2]) * .5; }
+  }
+}
+function settle(i, a, b) {                           // rest on the pile, sliding down where it is steep
+  const j = i * 3; let cx = Math.floor(a / CELL) + G/2, cz = Math.floor(b / CELL) + G/2;
+  if (cx < 1 || cz < 1 || cx > G-2 || cz > G-2) { S[i] = 2; return; }
+  for (let hop = 0; hop < 6; hop++) {
+    let c = cz * G + cx, low = c; for (const n of [c-1, c+1, c-G, c+G]) if (heap[n] < heap[low]) low = n;
+    if (heap[c] - heap[low] < .06) break;
+    const nx = low % G, nz = (low - nx) / G; a += (nx - cx) * CELL; b += (nz - cz) * CELL; cx = nx; cz = nz;
+    if (cx < 1 || cz < 1 || cx > G-2 || cz > G-2) break;
+  }
+  const c = cz * G + cx, h = FLOOR + heap[c]; heap[c] += PILE; cellOf[i] = c; S[i] = 2;
+  P[j] = up.x*h + rt.x*a + fw.x*b; P[j+1] = up.y*h + rt.y*a + fw.y*b; P[j+2] = up.z*h + rt.z*a + fw.z*b;
+}
+function stepCollapse(dt) {
+  const iq = globe.quaternion.clone().invert();      // world up, right and forward as the globe sees them
+  up.set(0,1,0).applyQuaternion(iq); rt.set(1,0,0).applyQuaternion(iq); fw.set(0,0,1).applyQuaternion(iq);
+  const still = V();
+  cracks = cracks.filter(c => {
+    for (let n = 0; n < 2; n++) { c.d.addScaledVector(c.a, .017).normalize(); c.a.addScaledVector(V().crossVectors(c.d, c.a), rnd(.55)).addScaledVector(c.d, -c.a.dot(c.d)).normalize(); breakShell(c.d.x, c.d.y, c.d.z, .014, still); }
+    return (c.life -= dt) > 0;
+  });
+  if (!doom && broken > N * (renderer.xr.isPresenting ? FALL_APART.headset : FALL_APART.screen)) doom = { d: lastHit.clone(), a: 0 };
+  if (doom && doom.a < 5) {
+    doom.a += dt * 1.5; const c = doom.a > Math.PI ? -2 : Math.cos(doom.a);
+    for (let i = 0; i < CORE0; i++) { const j = i * 3; if (!S[i] && homeN[j]*doom.d.x + homeN[j+1]*doom.d.y + homeN[j+2]*doom.d.z > c - Math.random() * .12) knock(i, -homeN[j]*.5, -homeN[j+1]*.5, -homeN[j+2]*.5); }
+    if (doom.a > 1.9) for (let i = CORE0; i < N; i++) if (!S[i]) { const j = i * 3, k = 1 + Math.random() * 1.6; knock(i, homeN[j]*k + up.x, homeN[j+1]*k + up.y, homeN[j+2]*k + up.z); }
+  }
+  const drag = Math.exp(-dt * .7), g = GRAVITY * dt;
+  for (let i = 0; i < N; i++) {
+    if (S[i] !== 1) continue; const j = i * 3;
+    let vx = vel[j]*drag - up.x*g, vy = vel[j+1]*drag - up.y*g, vz = vel[j+2]*drag - up.z*g;
+    let x = P[j] + vx*dt, y = P[j+1] + vy*dt, z = P[j+2] + vz*dt;
+    // tumble
+    const w = (2 + (i % 7)) * dt, a = Q[j], b = Q[j+1], c = Q[j+2], sx = (i % 3) - 1, sy = (i % 5) / 2 - 1, sz = .6;
+    let nx = a + (sy*c - sz*b)*w, ny = b + (sz*a - sx*c)*w, nz = c + (sx*b - sy*a)*w; const nl = 1 / (Math.hypot(nx, ny, nz) || 1);
+    Q[j] = nx*nl; Q[j+1] = ny*nl; Q[j+2] = nz*nl;
+    const h = x*up.x + y*up.y + z*up.z;
+    if (h < FLOOR + .5) {
+      const A = x*rt.x + y*rt.y + z*rt.z, B = x*fw.x + y*fw.y + z*fw.z, cx = Math.floor(A / CELL) + G/2, cz = Math.floor(B / CELL) + G/2;
+      const top = FLOOR + (cx >= 0 && cz >= 0 && cx < G && cz < G ? heap[cz * G + cx] : 0);
+      if (h < top) {
+        const vn = vx*up.x + vy*up.y + vz*up.z, e = top - h; x += up.x*e; y += up.y*e; z += up.z*e;
+        P[j] = x; P[j+1] = y; P[j+2] = z;
+        if (vn > -.7) { vel[j] = vel[j+1] = vel[j+2] = 0; settle(i, A, B); continue; }
+        vx = (vx - up.x*vn*1.45) * .6; vy = (vy - up.y*vn*1.45) * .6; vz = (vz - up.z*vn*1.45) * .6;
+      }
+    }
+    P[j] = x; P[j+1] = y; P[j+2] = z; vel[j] = vx; vel[j+1] = vy; vel[j+2] = vz;
+  }
+  const uc = earth.u.uCore; uc.value += (Math.min(1, broken / (N * .08)) - uc.value) * Math.min(1, dt * 4);
+  const left = Math.ceil((1 - broken / N) * 100);
+  if (left !== shownLeft) { shownLeft = left; info = collapseInfo(left); drawPanel(false); if (!left) live.textContent = 'The Earth has collapsed. Press Rebuild to put it back.'; }
+  upload();
+}
+const collapseInfo = left => left ? { title: 'Collapse', sub: renderer.xr.isPresenting ? 'Smash it with your hands.' : 'Sweep across the Earth.', text: 'Only a simulation. Rebuild puts it back.', rows: [['Left', left + '%']] }
+  : { title: 'All gone', sub: 'Only a simulation.', text: 'Push the pile around, or press Rebuild.', rows: [['Left', '0%']] };
+function stepRebuild(dt) {
+  rebuildT += dt; let done = true;
+  for (let i = 0; i < N; i++) {
+    if (!S[i]) continue; const j = i * 3; let t = (rebuildT - (1 - homeN[j+1]) * .35 - (i % 17) * .012) / 1.1;
+    if (t < 1) done = false; t = clamp(t, 0, 1); t = t * t * (3 - 2 * t);
+    for (let k = j; k < j + 3; k++) { P[k] = from[k] + (home[k] - from[k]) * t; Q[k] = fromN[k] + (homeN[k] - fromN[k]) * t + (t < 1 ? 1e-4 : 0); }
+  }
+  earth.u.uCore.value *= Math.exp(-dt * 3); upload();
+  if (done) resetEarth();
+}
+function resetEarth() {
+  P.set(home); Q.set(homeN); FREE.fill(-1); S.fill(0); heap.fill(0); cellOf.fill(-1); vel.fill(0);
+  broken = 0; doom = null; cracks = []; earth.u.uCore.value = 0; mode = 'off'; upload(); drawButton();
+}
+function toggleCollapse() {
+  touched = true; vYaw = vPitch = 0; hover = null;
+  if (mode === 'on') { mode = 'rebuild'; rebuildT = 0; from.set(P); fromN.set(Q); info = beforeInfo; drawPanel(); live.textContent = 'Rebuilding the Earth.'; }
+  else {
+    if (mode === 'rebuild') resetEarth(); else beforeInfo = selected < 0 ? info : renderer.xr.isPresenting ? XR_HELP : HELP;
+    mode = 'on'; shownLeft = 100; selected = -1; earth.u.uSel.value = -1; ring.visible = false; mouseMem.q = null;
+    info = collapseInfo(100); drawPanel(); live.textContent = 'Collapse is on. Sweep across the Earth to break it.';
+  }
+  drawButton();
+}
+const mouseMem = {}; let cursor = null;
 
 /* ───────── Screen: mouse, touch, keyboard ───────── */
 let gx = 0, gy = 0, dist = 1, zoom = 1;
@@ -368,8 +540,8 @@ function layout() {
     const width = 176, px = Math.min(W * .4 / width, H / 210);
     panelSpec = { width, px, x: W * .04, y: H * .33, z: 0, up: false };
   } else {
-    W = Math.max(2 * R / .88, 2 * R / .5 * asp); H = W / asp; gx = 0; gy = -H / 2 + R + H * .115;
-    const width = 138, px = Math.min(W * .9 / width, (H - 2 * R - H * .15) / 135);
+    W = Math.max(2 * R / .88, 2 * R / .5 * asp); H = W / asp; gx = 0; gy = -H / 2 + R + H * .16;
+    const width = 138, px = Math.min(W * .9 / width, (H - 2 * R - H * .2) / 135);
     panelSpec = { width, px, x: -width * px / 2, y: H * .5 - H * .045, z: 0, up: false };
   }
   dist = H / 2 / Math.tan(camera.fov / 2 * RAD);
@@ -399,10 +571,12 @@ const worldPerPx = () => 2 * dist * Math.tan(camera.fov / 2 * RAD) / innerHeight
 canvas.addEventListener('pointerdown', e => {
   canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]);
   if (fingers.size === 1) moved = 0; else moved = 99;
+  if (e.pointerType !== 'mouse') { cursor = [e.clientX, e.clientY]; mouseMem.q = null; }
   spread = 0; touched = holding = true; vYaw = vPitch = 0; canvas.classList.add('drag');
 });
 canvas.addEventListener('pointermove', e => {
   const f = fingers.get(e.pointerId);
+  cursor = f || e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null;
   hover = e.pointerType === 'mouse' && !f ? mouseHit(e) : null;
   if (!f) return;
   const dx = e.clientX - f[0], dy = e.clientY - f[1]; f[0] = e.clientX; f[1] = e.clientY;
@@ -410,47 +584,67 @@ canvas.addEventListener('pointermove', e => {
     const [a, b] = [...fingers.values()], s = Math.hypot(a[0]-b[0], a[1]-b[1]);
     if (spread) setZoom(zoom * s / spread); spread = s; return;
   }
+  if (mode === 'on') return;                       // the cursor smashes instead of spinning
   moved += Math.hypot(dx, dy);
   if (moved > 6) { const k = worldPerPx() / R; spin(dx * k, dy * k); track(dx * k, dy * k, 1/60); lastMove = performance.now(); }
 });
 let lastMove = 0;
 function release(e) {
   if (!fingers.delete(e.pointerId)) return;
-  if (e.type === 'pointerup') wakeAudio();
   if (fingers.size) return;
+  if (e.pointerType !== 'mouse') cursor = null;
   holding = false; canvas.classList.remove('drag');
   if (performance.now() - lastMove > 80) vYaw = vPitch = 0;
-  if (e.type === 'pointerup' && moved <= 6) { const h = mouseHit(e); if (h) select(toGlobe(h.dir), e.pointerType === 'mouse' ? 1.8 : 3); }
+  if (mode === 'off' && e.type === 'pointerup' && moved <= 6) { const h = mouseHit(e); if (h) select(toGlobe(h.dir), e.pointerType === 'mouse' ? 1.8 : 3); }
 }
 canvas.addEventListener('pointerup', release); canvas.addEventListener('pointercancel', release);
-canvas.addEventListener('pointerleave', () => hover = null);
+canvas.addEventListener('pointerleave', () => { hover = cursor = mouseMem.q = null; });
 function setZoom(z) { zoom = clamp(z, .6, 2.2); R = .18 * zoom; }
 canvas.addEventListener('wheel', e => { e.preventDefault(); setZoom(zoom * Math.exp(-e.deltaY * .001)); }, { passive: false });
 canvas.addEventListener('keydown', e => {
+  if (mode === 'on') return;
   const k = { ArrowLeft: [.12, 0], ArrowRight: [-.12, 0], ArrowUp: [0, .12], ArrowDown: [0, -.12] }[e.key];
   if (k) { touched = true; vYaw = vPitch = 0; spin(...k); e.preventDefault(); }
   if (e.key === 'Enter' || e.key === ' ') { touched = true; select(toGlobe(V(0, 0, 1)), 2.5); e.preventDefault(); }
 });
 addEventListener('resize', layout);
 
-/* ───────── The VR button, also drawn in pluses ───────── */
-const btn = $('vr'); let vrOK = false, btnHot = false;
-function drawButton() {
-  const label = vrOK ? 'Enter VR' : 'Open on a headset for VR', c = btn.firstChild, s = innerWidth < 600 ? 2.4 : 3;
-  const pad = vrOK ? 8 : 0, W = textWidth(label) + pad * 2, H = 8 + pad * 2, dpr = Math.min(devicePixelRatio, 3);
-  c.width = W * s * dpr; c.height = H * s * dpr; c.style.width = W * s + 'px'; c.style.height = H * s + 'px';
-  const g = c.getContext('2d'); g.scale(s * dpr, s * dpr);
-  g.fillStyle = vrOK ? (btnHot ? COLOR.ink : COLOR.accent) : COLOR.soft;
-  const dot = (x, y) => { g.fillRect(x + .03, y + .36, .94, .28); g.fillRect(x + .36, y + .03, .28, .94); };
+/* ───────── Buttons, also drawn in pluses ───────── */
+const btn = $('vr'), cBtn = $('collapse'); let vrOK = false; const hot = new Set();
+function buttonDots(label, pad, dot) {               // letters plus a frame of pluses
+  const W = textWidth(label) + pad * 2, H = 8 + pad * 2;
   eachDot(label, (x, y) => dot(x + pad, y + pad));
-  if (vrOK) { for (let x = 0; x < W; x += 2) { dot(x, 0); dot(x, H - 1); } for (let y = 2; y < H - 1; y += 2) { dot(0, y); dot(W - 1, y); } }
-  btn.disabled = !vrOK; btn.setAttribute('aria-label', label);
+  if (pad) { for (let x = 0; x < W; x += 2) { dot(x, 0); dot(x, H - 1); } for (let y = 2; y < H - 1; y += 2) { dot(0, y); dot(W - 1, y); } }
 }
-for (const [t, h] of [['pointerenter',1],['pointerleave',0],['focus',1],['blur',0]]) btn.addEventListener(t, () => { btnHot = !!h; drawButton(); });
+function paintButton(b, label, on, color) {
+  const c = b.firstChild, s = innerWidth < 600 ? 2.4 : 3, pad = on ? 8 : 0, W = textWidth(label) + pad * 2, H = 8 + pad * 2, dpr = Math.min(devicePixelRatio, 3);
+  c.width = W * s * dpr; c.height = H * s * dpr; c.style.width = W * s + 'px'; c.style.height = H * s + 'px';
+  const g = c.getContext('2d'); g.scale(s * dpr, s * dpr); g.fillStyle = !on ? COLOR.soft : hot.has(b) ? COLOR.ink : color;
+  buttonDots(label, pad, (x, y) => { g.fillRect(x + .03, y + .36, .94, .28); g.fillRect(x + .36, y + .03, .28, .94); });
+  b.disabled = !on; b.setAttribute('aria-label', label);
+}
+const collapseLabel = () => mode === 'on' ? 'Rebuild' : 'Collapse', BP = .0021;
+let xrHot = false, xrW = 0, xrH = 0, xrPressed = 0;
+function drawButton() {
+  paintButton(cBtn, collapseLabel(), true, COLOR.accent);
+  paintButton(btn, vrOK ? 'Enter VR' : 'Open on a headset for VR', vrOK, '#2440b0');
+  const t = collapseLabel(); xrW = (textWidth(t) + 16) * BP; xrH = 24 * BP; xrBtn.clear();
+  buttonDots(t, 8, (x, y) => xrBtn.add((x + .5) * BP - xrW / 2, xrH / 2 - (y + .5) * BP, 0, 0, 0, 1, .47 * BP, xrHot ? LIN.ink : LIN.accent));
+  xrBtn.done();
+}
+for (const b of [btn, cBtn]) for (const [t, h] of [['pointerenter',1],['pointerleave',0],['focus',1],['blur',0]])
+  b.addEventListener(t, () => { if (h && (t === 'focus' ? b.matches(':focus-visible') : true)) hot.add(b); else hot.delete(b); drawButton(); });
+cBtn.addEventListener('click', toggleCollapse);
+// the same button inside the headset: true when the ray points at it
+function rayOnButton(p) {
+  const o = xrBtn.worldToLocal(p.o.clone()), d = p.d.clone().transformDirection(xrBtn.matrixWorld.clone().invert());
+  if (o.z <= 0 || d.z >= 0) return false; const t = -o.z / d.z;
+  return Math.abs(o.x + d.x * t) < xrW / 2 + .008 && Math.abs(o.y + d.y * t) < xrH / 2 + .008;
+}
+function pressXR() { const t = performance.now(); if (t - xrPressed < 900) return; xrPressed = t; toggleCollapse(); }
 async function checkXR() { try { vrOK = !!navigator.xr && await navigator.xr.isSessionSupported('immersive-vr'); } catch { vrOK = false; } drawButton(); }
 navigator.xr?.addEventListener?.('devicechange', checkXR);
 btn.addEventListener('click', async () => {
-  wakeAudio();
   try { await renderer.xr.setSession(await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['hand-tracking'] })); }
   catch (err) { info = { title: 'VR did not start', sub: '', text: 'Close other VR apps, allow access when asked, then try again.', rows: [] }; drawPanel(); console.error(err); }
 });
@@ -460,11 +654,14 @@ let placeUntil = 0, xrRef = null; const inputs = new Map();
 const stateOf = src => { let s = inputs.get(src); if (!s) inputs.set(src, s = { near: null, pinch: null, inside: true, tip: null }); return s; };
 renderer.xr.addEventListener('sessionstart', () => {
   const ses = renderer.xr.getSession();
-  inputs.clear(); hover = null; holding = false; placeUntil = 0; R = XR_RADIUS; pitch = .16; vYaw = vPitch = 0;
-  if (info === HELP) info = { title: 'Plus Earth', sub: 'Swipe the globe to spin it.', text: 'Tap a place with your index finger. You can also pinch and drag, or pinch with both hands to resize.', rows: [] };
+  if (mode !== 'off') { resetEarth(); info = beforeInfo; }
+  xrBtn.visible = true; cursor = null; inputs.clear(); hover = null; holding = false; placeUntil = 0; R = XR_RADIUS; pitch = .16; vYaw = vPitch = 0;
+  if (info === HELP) info = XR_HELP;
   ses.addEventListener('selectstart', e => {
     const s = stateOf(e.inputSource), p = rayPose(e.frame, e.inputSource);
     if (!p || s.near) return;
+    if (!(s.tipGap < .09) && rayOnButton(p)) { pressXR(); return; }
+    if (mode === 'on') return;
     const h = hitGlobe(p.o, p.d), reach = h ? h.t : p.o.distanceTo(globe.getWorldPosition(V()));
     s.pinch = { hit: h && toGlobe(h.dir), reach, start: grab(p, reach), last: grab(p, reach), t: performance.now(), drag: false };
     touched = true; vYaw = vPitch = 0;
@@ -477,7 +674,7 @@ renderer.xr.addEventListener('sessionstart', () => {
 });
 renderer.xr.addEventListener('sessionend', () => {
   hands.clear(); hands.done(); rays.clear(); rays.done(); setPoke(0); setPoke(1); xrRef = null; holding = false;
-  if (selected < 0) info = HELP;
+  xrBtn.visible = false; if (mode !== 'off') resetEarth(); if (selected < 0) info = HELP;
   layout();
 });
 function rayPose(frame, src) {
@@ -497,7 +694,8 @@ function placeRig(frame) {
   globe.position.set(0, -.23, -.49);
   panelSpec = { width: 180, px: .0021, up: true, x: 0, y: 0, z: -.56 }; panelY(); drawPanel();
 }
-const panelY = () => { panelSpec.y = globe.position.y + R * 1.06 + .045; panelSpec.x = globe.position.x; panelSpec.z = globe.position.z - .09; panel.position.set(panelSpec.x, panelSpec.y, panelSpec.z); };
+const panelY = () => { panelSpec.y = globe.position.y + R * 1.06 + .045; panelSpec.x = globe.position.x; panelSpec.z = globe.position.z - .09; panel.position.set(panelSpec.x, panelSpec.y, panelSpec.z);
+  xrBtn.position.set(globe.position.x - R - .12, globe.position.y + .02, globe.position.z + .07); xrBtn.rotation.y = .5; };
 
 const F = ['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'];
 const BONES = [['wrist','thumb-metacarpal'],['thumb-metacarpal','thumb-phalanx-proximal'],['thumb-phalanx-proximal','thumb-phalanx-distal'],['thumb-phalanx-distal','thumb-tip'],
@@ -529,7 +727,8 @@ function updateXR(frame, dt, now) {
   const ses = renderer.xr.getSession(), ref = renderer.xr.getReferenceSpace(); if (!ses || !ref) return;
   if (xrRef !== ref) { xrRef = ref; placeUntil = now + 600; ref.addEventListener?.('reset', () => placeUntil = performance.now() + 100); }
   if (placeUntil) { placeRig(frame); if (now > placeUntil) placeUntil = 0; }
-  rig.updateMatrixWorld();
+  applyGlobe(); rig.updateMatrixWorld();
+  const smash = mode === 'on'; let onBtn = false; balls.length = 0;
   hands.clear(); rays.clear(); holding = false;
   let slot = 0; const pinching = [], rigInv = q2.copy(rig.quaternion).invert().clone();
 
@@ -540,7 +739,15 @@ function updateXR(frame, dt, now) {
       for (const [name, space] of src.hand) { const p = frame.getJointPose?.(space, ref); if (p) { const t = p.transform.position; j[name] = { p: V(t.x, t.y, t.z), r: p.radius || .008 }; } }
       drawHand(j);
       const tip = j['index-finger-tip'];
-      if (tip) {
+      if (tip) {                                                       // press the Collapse button with a fingertip
+        const b = xrBtn.worldToLocal(tip.p.clone()), over = Math.abs(b.x) < xrW / 2 + .01 && Math.abs(b.y) < xrH / 2 + .01, z = b.z - tip.r * .6;
+        if (over && z > -.03 && z < .05) onBtn = true;
+        if (over && z < 0 && z > -.05 && s.btnZ >= 0) pressXR();
+        s.btnZ = z; s.tipGap = Math.hypot(b.x, b.y, b.z);
+      }
+      if (smash) collectBalls(s, j, dt); else s.old = null;
+      if (smash) { s.near = null; s.inside = true; }
+      else if (tip) {
         // fingertip relative to the globe, measured in globe radii
         const v = rig.worldToLocal(tip.p.clone()).sub(globe.position), gap = v.length() - R * 1.03 - tip.r * .6;
         d = v.clone().normalize(); glow = clamp(1 - gap / .07, 0, 1);
@@ -561,7 +768,12 @@ function updateXR(frame, dt, now) {
     if (s.pinch && p) pinching.push([s.pinch, grab(p, s.pinch.reach)]);
     if (s.near || s.pinch) holding = true;
     // far away: aim with a ray of pluses
-    if (p && glow < .05 && src.targetRayMode === 'tracked-pointer') {
+    if (p && src.targetRayMode === 'tracked-pointer' && !(s.tipGap < .09) && rayOnButton(p)) { onBtn = true; drawRay(p.o, p.d, p.o.distanceTo(xrBtn.getWorldPosition(V()))); }
+    else if (smash && p && !src.hand) {
+      const o = globe.worldToLocal(p.o.clone()), dl = p.d.clone().transformDirection(globe.matrixWorld.clone().invert());
+      hitWithRay(o, dl, s.mem ||= {}, dt); drawRay(p.o, p.d, .7);
+    }
+    else if (!smash && p && glow < .05 && src.targetRayMode === 'tracked-pointer') {
       const h = hitGlobe(p.o, p.d);
       if (h) { d = h.dir; glow = .8; }
       if (h || !src.hand) drawRay(p.o, p.d, h ? h.t : .7);
@@ -584,7 +796,20 @@ function updateXR(frame, dt, now) {
       const g = 1.2 / R; spin(m.x * g, -m.y * g); track(m.x * g, -m.y * g, dt);
     }
   }
+  if (onBtn !== xrHot) { xrHot = onBtn; drawButton(); }
+  if (smash) { for (const b of balls) hitWithBall(b.p, b.r, b.v); pushLoose(); }
   hands.done(); rays.done();
+}
+function collectBalls(s, j, dt) {                    // every joint, and the middle of every bone, can hit things
+  const now = {}, put = (k, p, r) => {
+    const q = globe.worldToLocal(p.clone()), old = s.old?.[k] || q, v = q.clone().sub(old).divideScalar(dt), l = v.length(); now[k] = q; r /= R;
+    if (l > 6) v.multiplyScalar(6 / l);
+    if (q.distanceTo(old) > r) balls.push({ p: q.clone().add(old).multiplyScalar(.5), r, v });
+    balls.push({ p: q, r, v });
+  };
+  for (const k in j) put(k, j[k].p, j[k].r);
+  for (const [a, b] of BONES) if (j[a] && j[b]) put(a + b, j[a].p.clone().add(j[b].p).multiplyScalar(.5), (j[a].r + j[b].r) / 2);
+  s.old = now;
 }
 
 /* ───────── Loop ───────── */
@@ -593,19 +818,26 @@ renderer.setAnimationLoop((now, frame) => {
   const dt = clamp((now - prev) / 1000, .001, .05); prev = now;
   if (renderer.xr.isPresenting) { if (frame) updateXR(frame, dt, performance.now()); }
   else {
-    setPoke(0, hover && toGlobe(hover.dir), .8);
+    setPoke(0, mode !== 'on' && hover && toGlobe(hover.dir), .8);
+    if (mode === 'on' && cursor) {
+      applyGlobe(); globe.updateWorldMatrix(true, false);
+      ray.setFromCamera({ x: cursor[0] / innerWidth * 2 - 1, y: 1 - cursor[1] / innerHeight * 2 }, camera);
+      hitWithRay(globe.worldToLocal(ray.ray.origin.clone()), ray.ray.direction.clone().transformDirection(globe.matrixWorld.clone().invert()), mouseMem, dt);
+    }
     globe.position.set(gx, gy, 0);
   }
-  if (!holding) {
+  if (mode === 'on') vYaw = vPitch = 0;
+  else if (!holding) {
     if (!touched && !calm.matches) yaw += dt * .1;
     spin(vYaw * dt, vPitch * dt); const k = Math.exp(-dt * 2.2); vYaw *= k; vPitch *= k;
   }
   applyGlobe();
+  if (mode === 'on') stepCollapse(dt); else if (mode === 'rebuild') stepRebuild(dt);
   panel.u.uTime.value += dt; earth.u.uRipple.value.w += dt * 1.1;
   renderer.render(scene, camera);
 });
 layout(); checkXR();
-window.plusEarth = { get state() { return { yaw, pitch, R, selected, title: info.title, globe: globe.getWorldPosition(V()).toArray(), tris: renderer.info.render.triangles }; } };
+window.plusEarth = { get state() { return { mode, left: 1 - broken / N, btn: xrBtn.getWorldPosition(V()).toArray(), yaw, pitch, R, selected, title: info.title, globe: globe.getWorldPosition(V()).toArray(), tris: renderer.info.render.triangles }; } };
 </script>
 </body>
 </html>
