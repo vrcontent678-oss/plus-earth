@@ -14,14 +14,16 @@ html,body{margin:0;height:100%;background:#fff;overflow:hidden}
 #bar button{padding:0;border:0;background:none;outline:0;cursor:pointer;pointer-events:auto;touch-action:manipulation}
 #bar button:disabled{cursor:default;pointer-events:none}
 #bar canvas{display:block;background:#fff}
+body:not(.own) #visit,.tool #collapse,.tool #env,.tool #visit,.tool #vr:disabled{display:none}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-@media (min-aspect-ratio:12/10){body:not(.open) #bar{left:54%;right:12px;bottom:36px;justify-content:flex-start;gap:14px 24px}.open #bar{left:71%;right:8px;bottom:36px;justify-content:flex-start;gap:12px}}
+@media (max-aspect-ratio:12/10){.own #collapse{display:none}.building #bar{bottom:auto;top:14px;justify-content:flex-end;right:14px}}
+@media (min-aspect-ratio:12/10){body:not(.open) #bar{left:54%;right:12px;bottom:36px;justify-content:flex-start;gap:14px 24px}.tool #bar{left:auto!important;bottom:14px!important}.open #bar{left:71%;right:8px;bottom:36px;justify-content:flex-start;gap:12px}}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js"}}</script>
 </head>
 <body>
 <canvas id="view" tabindex="0" aria-label="Globe made of plus signs. Drag to spin, click a place to read about it. With Collapse on, sweep across it to break it. Arrow keys also spin it."></canvas>
-<div id="bar"><button id="collapse" aria-label="Collapse"><canvas></canvas></button><button id="vr" disabled aria-label="Checking for a headset"><canvas></canvas></button></div>
+<div id="bar"><button id="visit" aria-label="Go there"><canvas></canvas></button><button id="collapse" aria-label="Collapse"><canvas></canvas></button><button id="env" aria-label="Environments"><canvas></canvas></button><button id="vr" disabled aria-label="Checking for a headset"><canvas></canvas></button></div>
 <div id="live" class="sr" aria-live="polite"></div>
 
 <script type="module">
@@ -151,7 +153,7 @@ function wrap(s, max) {
 /* ───────── One shared mesh type: a cloud of pluses ───────── */
 const VERT = `
 attribute vec3 iPos; attribute vec3 iNor; attribute vec3 iCol; attribute float iSize; attribute float iId; attribute float iDelay;
-uniform float uTime, uSel, uShade, uFace, uCore; uniform vec3 uAccent; uniform vec4 uPoke[3]; uniform vec4 uRipple; uniform vec3 uClip;
+uniform float uTime, uSel, uShade, uFace, uCore; uniform vec3 uAccent; uniform vec4 uPoke[3]; uniform vec4 uRipple; uniform vec3 uClip; uniform float uSun;
 varying vec3 vCol;
 void main(){
   vCol = vec3(1.);
@@ -185,6 +187,7 @@ void main(){
     else if (f < 0.) { gl_Position = vec4(2., 2., 2., 1.); return; }   // hide the far side
     col = mix(vec3(1.), col, mix(.45, 1., smoothstep(0., .55, f)));
   }
+  if (uSun > 0.) col *= .58 + .5 * smoothstep(-.7, .9, dot(normalize(mat3(modelMatrix) * n), vec3(.42, .78, .46)));
   vCol = col;
   gl_Position = projectionMatrix * mv;
 }`;
@@ -204,7 +207,7 @@ class Pluses extends THREE.Mesh {
       g.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(max * n), n));
     g.instanceCount = 0;
     super(g, new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: FRAG, side: shade ? THREE.DoubleSide : THREE.FrontSide, uniforms: {
-      uCore: { value: 0 }, uClip: { value: new THREE.Vector3() },
+      uCore: { value: 0 }, uClip: { value: new THREE.Vector3() }, uSun: { value: 0 },
       uTime: { value: 99 }, uSel: { value: -1 }, uShade: { value: shade }, uFace: { value: face },
       uAccent: { value: new THREE.Vector3(...LIN.accent) },
       uPoke: { value: [0,1,2].map(() => new THREE.Vector4()) }, uRipple: { value: new THREE.Vector4(0,1,0,9) } } }));
@@ -234,7 +237,7 @@ renderer.xr.enabled = true;
 renderer.xr.setReferenceSpaceType('local');
 renderer.xr.setFoveation(.3);
 const scene = new THREE.Scene(); scene.background = new THREE.Color(0xffffff);
-const camera = new THREE.PerspectiveCamera(30, 1, .01, 50);
+const camera = new THREE.PerspectiveCamera(30, 1, .02, 300);
 const rig = new THREE.Group(); scene.add(rig);               // stands in front of the viewer, facing them
 const globe = new THREE.Group(); rig.add(globe);              // unit sphere, scaled to its radius
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -294,6 +297,7 @@ function track(dy, dp, dt) { const k = .35; vYaw += (dy/dt - vYaw) * k; vPitch +
 
 /* ───────── Picking and the info text ───────── */
 function pick(d, tolerance) {                    // d: unit direction in globe space
+  const own = owner[cellAt(d)]; if (own >= 0) { if (!placeDir.some(p => p.dot(d) > Math.cos(1.1 * RAD))) return OWN + own; tolerance = 1.1; }
   let best = -1, bd = Math.cos(tolerance * RAD);
   placeDir.forEach((p, i) => { const c = p.dot(d); if (c > bd) { bd = c; best = MARK + i; } });
   if (best >= 0) return best;
@@ -308,6 +312,7 @@ const coords = (la, lo) => `${Math.abs(la).toFixed(1)} ${la < 0 ? 'S' : 'N'}, ${
 const people = n => n >= 1e9 ? (n/1e9).toFixed(2) + ' billion' : n >= 1e6 ? (n/1e6).toFixed(1) + ' million' : n.toLocaleString('en-US');
 const HELP = { title: 'Plus Earth', sub: 'Spin it. Tap any place.', rows: [], text: '' };
 function describe(id, d) {
+  if (isOwn(id)) return describeOwn(byId(id), d);
   if (id >= MARK) { const p = PLACES[id - MARK]; return { title: p[0], sub: p[1], text: p[4], rows: [['Where', coords(p[2], p[3])]] }; }
   const lat = Math.asin(clamp(d.y, -1, 1)) / RAD, lon = Math.atan2(d.x, d.z) / RAD;
   if (id >= WATER) return { title: DATA.w[id - WATER], sub: /lake|caspian/i.test(DATA.w[id - WATER]) ? 'Inland water' : 'Water', text: WATER_TEXT[DATA.w[id - WATER]] || '', rows: [['Where', coords(lat, lon)]] };
@@ -347,8 +352,9 @@ function drawPanel(animate = true) {
   return height * px;
 }
 let selected = -1;
-function select(d, tolerance) {
-  const id = pick(d, tolerance), at = id >= MARK ? placeDir[id - MARK] : tiny.includes(id) ? firstDir[id] : d;
+function select(d, tolerance, exact) {
+  if (view !== 'earth') return;
+  const id = exact && owner[cellAt(d)] >= 0 ? OWN + owner[cellAt(d)] : pick(d, tolerance), at = isOwn(id) ? d : id >= MARK ? placeDir[id - MARK] : tiny.includes(id) ? firstDir[id] : d;
   selected = id; info = describe(id, d);
   earth.u.uSel.value = id; earth.u.uRipple.value.set(at.x, at.y, at.z, 0);
   const a = V().crossVectors(Math.abs(at.y) > .9 ? AX : AY, at).normalize(), b = V().crossVectors(at, a);
@@ -359,7 +365,7 @@ function select(d, tolerance) {
   }
   ring.done(); ring.visible = true;
   live.textContent = [info.title, info.sub, info.text, ...info.rows.map(r => r.join(': '))].filter(Boolean).join('. ');
-  openPhotos(id, info.title);
+  document.body.classList.toggle('own', isOwn(id)); openPhotos(id, info.title); drawUI();
   if (renderer.xr.isPresenting) drawPanel(); else layout(); panel.u.uTime.value = 0; drawButton();
 }
 
@@ -429,7 +435,7 @@ function openPhotos(id, name) {
   const kind = id >= MARK ? 'place' : id >= WATER ? 'water' : 'country';
   G3.job?.abort(); const job = G3.job = new AbortController();
   clearItems(); G3.open = true; G3.name = name; G3.scroll = G3.v = 0; G3.msg = 'Loading photos...'; buildGallery();
-  findPhotos(name, kind, job.signal).then(list => {
+  (isOwn(id) ? Promise.resolve().then(() => autoPhotos(byId(id))) : findPhotos(name, kind, job.signal)).then(list => {
     if (job.signal.aborted) return;
     G3.msg = list.length ? '' : 'No photos found for this place.';
     G3.items = list.map(p => {
@@ -438,9 +444,9 @@ function openPhotos(id, name) {
       galBody.add(mesh); return { ...p, mesh, rows: Math.round(COLS * clamp(p.h / p.w, .3, 1.2)) };
     });
     buildGallery(); live.textContent += ` ${list.length} photos.`;
-  }).catch(err => { if (job.signal.aborted) return; console.warn(err); G3.msg = 'Could not load photos. Check your internet connection.'; buildGallery(); });
+  }).catch(err => { if (job.signal.aborted) return; console.warn(err); G3.msg = isOwn(id) ? 'Could not make the pictures.' : 'Could not load photos. Check your internet connection.'; buildGallery(); });
 }
-function closePhotos() { G3.job?.abort(); if (!G3.open) return; G3.open = false; clearItems(); gal.visible = false; layout(); }
+function closePhotos() { G3.job?.abort(); document.body.classList.remove('own'); if (!G3.open) return; G3.open = false; clearItems(); gal.visible = false; layout(); }
 const cut = (t, n) => t.length > n ? t.slice(0, n - 3).trim() + '...' : t;
 function buildGallery() {
   gal.visible = G3.open; if (!G3.open) return;
@@ -471,8 +477,8 @@ function scrollTo(v) {
   thumb.position.y = maxScroll() ? -G3.scroll / maxScroll() * (G3.h - G3.thumbH) : 0;
 }
 function loadPhoto(it) {
-  it.asked = true; const img = new Image(); img.crossOrigin = 'anonymous';
-  img.onload = () => {
+  it.asked = true; const img = it.canvas || new Image();
+  const done = () => {
     if (!G3.items.includes(it)) return;
     const c = document.createElement('canvas'); c.width = COLS; c.height = it.rows;
     const g = c.getContext('2d'), a = it.rows / COLS, sw = Math.min(img.width, img.height / a), sh = sw * a;
@@ -480,7 +486,7 @@ function loadPhoto(it) {
     const t = it.tex = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.minFilter = t.magFilter = THREE.NearestFilter; t.generateMipmaps = false;
     it.mesh.material.uniforms.uTex.value = t; it.ready = true;
   };
-  img.src = it.src;
+  if (it.canvas) done(); else { img.crossOrigin = 'anonymous'; img.onload = done; img.src = it.src; }
 }
 function stepGallery(dt) {
   if (!G3.open) return;
@@ -666,17 +672,17 @@ function stepRebuild(dt) {
 }
 function resetEarth() {
   P.set(home); Q.set(homeN); FREE.fill(-1); S.fill(0); heap.fill(0); cellOf.fill(-1); vel.fill(0);
-  broken = 0; doom = null; cracks = []; earth.u.uCore.value = 0; mode = 'off'; upload(); drawButton();
+  broken = 0; doom = null; cracks = []; earth.u.uCore.value = 0; mode = 'off'; upload(); drawButton(); drawUI();
 }
 function toggleCollapse() {
   touched = true; vYaw = vPitch = 0; hover = null;
   if (mode === 'on') { mode = 'rebuild'; rebuildT = 0; from.set(P); fromN.set(Q); info = beforeInfo; drawPanel(); live.textContent = 'Rebuilding the Earth.'; }
   else {
     if (mode === 'rebuild') resetEarth(); else beforeInfo = selected < 0 ? info : renderer.xr.isPresenting ? XR_HELP : HELP;
-    closePhotos(); mode = 'on'; shownLeft = 100; selected = -1; earth.u.uSel.value = -1; ring.visible = false; mouseMem.q = null;
+    closePhotos(); document.body.classList.remove('own'); mode = 'on'; shownLeft = 100; selected = -1; earth.u.uSel.value = -1; ring.visible = false; mouseMem.q = null;
     info = collapseInfo(100); drawPanel(); live.textContent = 'Collapse is on. Sweep across the Earth to break it.';
   }
-  drawButton();
+  drawButton(); drawUI();
 }
 const mouseMem = {}; let cursor = null;
 
@@ -712,7 +718,7 @@ function layout(snap = false) {
   camera.position.set(0, 0, dist); camera.quaternion.identity();
   rig.position.set(0, 0, 0); rig.quaternion.identity();
   globe.position.set(gx, gy, 0); R *= zoom;
-  drawPanel(false); drawButton();
+  drawPanel(false); drawButton(); placeUI();
 }
 function placePhotos(x, y, z, w, h, turn) {
   gal.position.set(x, y, z); gal.rotation.y = turn; Object.assign(G3, { w, h, bar: w * .021, iw: w * .92 }); buildGallery();
@@ -720,6 +726,7 @@ function placePhotos(x, y, z, w, h, turn) {
 const ray = new THREE.Raycaster(), inv = new THREE.Quaternion(), m = V();
 // where a world-space ray meets the globe, as a unit direction from its centre (rig space)
 function hitGlobe(o, d) {
+  if (!globe.visible) return null;
   const c = globe.getWorldPosition(V()), oc = o.clone().sub(c), b = oc.dot(d), r = R * 1.015, k = b*b - oc.lengthSq() + r*r;
   if (k < 0) return null;
   const t = -b - Math.sqrt(k); if (t < 0) return null;
@@ -737,6 +744,7 @@ const worldPerPx = () => 2 * dist * Math.tan(camera.fov / 2 * RAD) / innerHeight
 let wallDrag = null;
 const wallHit = (e, anywhere) => { mouseHit(e); return rayOnPhotos(ray.ray.origin, ray.ray.direction, anywhere); };
 canvas.addEventListener('pointerdown', e => {
+  canvas.focus({ preventScroll: true }); if (toolDown(e)) return;
   const h = !fingers.size && !wallDrag && wallHit(e);
   if (h) { canvas.setPointerCapture(e.pointerId); wallDrag = { id: e.pointerId, g: grabPhotos(h), t: performance.now(), sx: e.clientX, sy: e.clientY }; return; }
   canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]);
@@ -745,6 +753,7 @@ canvas.addEventListener('pointerdown', e => {
   spread = 0; touched = holding = true; vYaw = vPitch = 0; canvas.classList.add('drag');
 });
 canvas.addEventListener('pointermove', e => {
+  if (toolMove(e)) return;
   if (wallDrag?.id === e.pointerId) { const h = wallHit(e, true), t = performance.now(); if (h) dragPhotos(wallDrag.g, h.y, Math.max(.004, (t - wallDrag.t) / 1000)); wallDrag.t = t; return; }
   const f = fingers.get(e.pointerId);
   cursor = f || e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null;
@@ -762,9 +771,10 @@ canvas.addEventListener('pointermove', e => {
 });
 let lastMove = 0;
 function release(e) {
+  if (toolUp(e)) return;
   if (wallDrag?.id === e.pointerId) {                // a click on a photo opens its page, with the photographer's details
     const { g, t, sx, sy } = wallDrag; wallDrag = null; G3.held = false; if (performance.now() - t > 90) G3.v = 0;
-    if (e.type === 'pointerup' && !g.bar && Math.hypot(e.clientX - sx, e.clientY - sy) < 5) { const y = g.y - G3.scroll, it = G3.items.find(i => y < i.top && y > i.top - i.hgt); if (it) open(it.page, '_blank', 'noopener'); }
+    if (e.type === 'pointerup' && !g.bar && Math.hypot(e.clientX - sx, e.clientY - sy) < 5) { const y = g.y - G3.scroll, it = G3.items.find(i => y < i.top && y > i.top - i.hgt); if (it?.page) open(it.page, '_blank', 'noopener'); }
     return;
   }
   if (!fingers.delete(e.pointerId)) return;
@@ -777,11 +787,11 @@ function release(e) {
 canvas.addEventListener('pointerup', release); canvas.addEventListener('pointercancel', release);
 canvas.addEventListener('pointerleave', () => { hover = cursor = mouseMem.q = null; });
 function setZoom(z) { zoom = clamp(z, .6, 2.2); R = .18 * zoom; }
-canvas.addEventListener('wheel', e => { e.preventDefault(); if (wallHit(e)) { G3.v = 0; scrollTo(G3.scroll + e.deltaY * (e.deltaMode ? 30 : 1) * worldPerPx()); return; } setZoom(zoom * Math.exp(-e.deltaY * .001)); }, { passive: false });
+canvas.addEventListener('wheel', e => { e.preventDefault(); if (view === 'build') { orbit.d = clamp(orbit.d * Math.exp(e.deltaY * .001), 2, 90); return; } if (wallHit(e)) { G3.v = 0; scrollTo(G3.scroll + e.deltaY * (e.deltaMode ? 30 : 1) * worldPerPx()); return; } setZoom(zoom * Math.exp(-e.deltaY * .001)); }, { passive: false });
 canvas.addEventListener('keydown', e => {
-  if (mode === 'on') return;
+  if (mode === 'on' || view !== 'earth' && view !== 'draw') return;
   if (G3.open && (e.key === 'PageDown' || e.key === 'PageUp')) { scrollTo(G3.scroll + (e.key === 'PageDown' ? .8 : -.8) * G3.h); e.preventDefault(); return; }
-  if (e.key === 'Escape') { closePhotos(); return; }
+  if (e.key === 'Escape') { if (view === 'earth') closePhotos(); return; }
   const k = { ArrowLeft: [.12, 0], ArrowRight: [-.12, 0], ArrowUp: [0, .12], ArrowDown: [0, -.12] }[e.key];
   if (k) { touched = true; vYaw = vPitch = 0; spin(...k); e.preventDefault(); }
   if (e.key === 'Enter' || e.key === ' ') { touched = true; select(toGlobe(V(0, 0, 1)), 2.5); e.preventDefault(); }
@@ -789,7 +799,7 @@ canvas.addEventListener('keydown', e => {
 addEventListener('resize', () => layout(true));
 
 /* ───────── Buttons, also drawn in pluses ───────── */
-const btn = $('vr'), cBtn = $('collapse'); let vrOK = false; const hot = new Set();
+const btn = $('vr'), cBtn = $('collapse'), eBtn = $('env'), vBtn = $('visit'); let vrOK = false; const hot = new Set();
 function buttonDots(label, pad, dot) {               // letters plus a frame of pluses
   const W = textWidth(label) + pad * 2, H = 8 + pad * 2;
   eachDot(label, (x, y) => dot(x + pad, y + pad));
@@ -805,17 +815,20 @@ function paintButton(b, label, on, color) {
 const collapseLabel = () => mode === 'on' ? 'Rebuild' : 'Collapse', BP = .0021;
 let xrHot = false, xrW = 0, xrH = 0, xrPressed = 0;
 function drawButton() {
-  paintButton(cBtn, collapseLabel(), true, COLOR.accent);
+  paintButton(cBtn, collapseLabel(), true, COLOR.accent); paintButton(eBtn, 'Environments', true, '#2440b0'); paintButton(vBtn, 'Go there', true, COLOR.accent);
   paintButton(btn, vrOK ? 'Enter VR' : 'Open on a headset for VR', vrOK, '#2440b0');
   const t = collapseLabel(); xrW = (textWidth(t) + 16) * BP; xrH = 24 * BP; xrBtn.clear();
   buttonDots(t, 8, (x, y) => xrBtn.add((x + .5) * BP - xrW / 2, xrH / 2 - (y + .5) * BP, 0, 0, 0, 1, .47 * BP, xrHot ? LIN.ink : LIN.accent));
   xrBtn.done();
 }
-for (const b of [btn, cBtn]) for (const [t, h] of [['pointerenter',1],['pointerleave',0],['focus',1],['blur',0]])
+for (const b of [btn, cBtn, eBtn, vBtn]) for (const [t, h] of [['pointerenter',1],['pointerleave',0],['focus',1],['blur',0]])
   b.addEventListener(t, () => { if (h && (t === 'focus' ? b.matches(':focus-visible') : true)) hot.add(b); else hot.delete(b); drawButton(); });
 cBtn.addEventListener('click', toggleCollapse);
+eBtn.addEventListener('click', () => { setView('menu'); canvas.focus(); });
+vBtn.addEventListener('click', () => { const w = byId(selected); if (w) openBuild(w, true); });
 // the same button inside the headset: true when the ray points at it
 function rayOnButton(p) {
+  if (!xrBtn.visible) return false;
   const o = xrBtn.worldToLocal(p.o.clone()), d = p.d.clone().transformDirection(xrBtn.matrixWorld.clone().invert());
   if (o.z <= 0 || d.z >= 0) return false; const t = -o.z / d.z;
   return Math.abs(o.x + d.x * t) < xrW / 2 + .008 && Math.abs(o.y + d.y * t) < xrH / 2 + .008;
@@ -837,9 +850,11 @@ renderer.xr.addEventListener('sessionstart', () => {
   if (mode !== 'off') { resetEarth(); info = beforeInfo; }
   xrBtn.visible = true; cursor = null; inputs.clear(); hover = null; holding = false; placeUntil = 0; R = XR_RADIUS; pitch = .16; vYaw = vPitch = 0;
   if (info === HELP) info = XR_HELP;
+  camera.position.set(0, 0, 0); camera.quaternion.identity(); xrBtn.visible = view === 'earth'; drawUI();
   ses.addEventListener('selectstart', e => {
     const s = stateOf(e.inputSource), p = rayPose(e.frame, e.inputSource);
     if (!p || s.near) return;
+    if (toolSelect(e, s, p)) return;
     if (!(s.tipGap < .09) && rayOnButton(p)) { pressXR(); return; }
     if (mode === 'on') return;
     const wall = !s.touchWall && rayOnPhotos(p.o, p.d);
@@ -849,7 +864,7 @@ renderer.xr.addEventListener('sessionstart', () => {
     touched = true; vYaw = vPitch = 0;
   });
   ses.addEventListener('selectend', e => {
-    const s = stateOf(e.inputSource), p = s.pinch; s.pinch = null; s.wall = null;
+    const s = stateOf(e.inputSource), p = s.pinch; s.pinch = null; s.wall = null; toolRelease(s);
     if (p && !p.drag && p.hit && performance.now() - p.t < 700) select(p.hit, 2.5);
   });
   ses.addEventListener('inputsourceschange', e => e.removed.forEach(r => inputs.delete(r)));
@@ -857,6 +872,7 @@ renderer.xr.addEventListener('sessionstart', () => {
 renderer.xr.addEventListener('sessionend', () => {
   hands.clear(); hands.done(); rays.clear(); rays.done(); for (const c of pads) c.visible = false; G3.held = false; setPoke(0); setPoke(1); xrRef = null; holding = false;
   xrBtn.visible = false; if (mode !== 'off') resetEarth(); if (selected < 0) info = HELP;
+  bld.position.set(0, 0, 0); bld.rotation.set(0, 0, 0); bld.scale.setScalar(1); inside = false; uiHot = null; hold = null; drawUI();
   layout(true);
 });
 function rayPose(frame, src) {
@@ -874,11 +890,11 @@ function placeRig(frame) {
   const { position: a, orientation: o } = p.transform, f = V(0, 0, -1).applyQuaternion(new THREE.Quaternion(o.x, o.y, o.z, o.w));
   rig.position.set(a.x, a.y, a.z); rig.quaternion.setFromAxisAngle(AY, Math.atan2(-f.x, -f.z)); rig.updateMatrixWorld();
   shifted = G3.open ? SHIFT : 0; globe.position.set(-shifted, -.23, -.49);
-  panelSpec = { width: 180, px: .0021, up: true, x: 0, y: 0, z: -.56 }; panelY(); placePhotos(gal.position.x, gal.position.y, gal.position.z, .27, .40, -.65); drawPanel();
+  panelSpec = { width: 180, px: .0021, up: true, x: 0, y: 0, z: -.56 }; panelY(); placePhotos(gal.position.x, gal.position.y, gal.position.z, .27, .40, -.65); drawPanel(); placeUI(); if (view === 'build') setInside(inside);
 }
 const panelY = () => { panelSpec.y = globe.position.y + R * 1.06 + .045; panelSpec.x = globe.position.x; panelSpec.z = globe.position.z - .09; panel.position.set(panelSpec.x, panelSpec.y, panelSpec.z);
   xrBtn.position.set(globe.position.x - R - .12, globe.position.y + .02, globe.position.z + .07); xrBtn.rotation.y = .6;
-  gal.position.set(globe.position.x + R + .045, globe.position.y + R + .06, globe.position.z + .02); gal.rotation.y = -.65; };
+  gal.position.set(globe.position.x + R + .045, globe.position.y + R + .06, globe.position.z + .02); gal.rotation.y = -.65; placeUI(); };
 
 const F = ['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'];
 const BONES = [['wrist','thumb-metacarpal'],['thumb-metacarpal','thumb-phalanx-proximal'],['thumb-phalanx-proximal','thumb-phalanx-distal'],['thumb-phalanx-distal','thumb-tip'],
@@ -934,7 +950,7 @@ function updateXR(frame, dt, now) {
   const ses = renderer.xr.getSession(), ref = renderer.xr.getReferenceSpace(); if (!ses || !ref) return;
   if (xrRef !== ref) { xrRef = ref; placeUntil = now + 600; ref.addEventListener?.('reset', () => placeUntil = performance.now() + 100); }
   if (placeUntil) { placeRig(frame); if (now > placeUntil) placeUntil = 0; }
-  const want = G3.open ? SHIFT : 0;
+  const want = G3.open || view === 'menu' || view === 'name' || view === 'draw' ? (view === 'earth' ? SHIFT : .19) : 0, used = []; let hotKey = null;
   if (Math.abs(want - shifted) > 1e-4) { const m = (want - shifted) * (1 - Math.exp(-dt * 7)); shifted += m; globe.position.x -= m; panelY(); }
   applyGlobe(); rig.updateMatrixWorld();
   const smash = mode === 'on'; let onBtn = false; balls.length = 0;
@@ -948,7 +964,8 @@ function updateXR(frame, dt, now) {
       for (const [name, space] of src.hand) { const p = frame.getJointPose?.(space, ref); if (p) { const t = p.transform.position; j[name] = { p: V(t.x, t.y, t.z), r: p.radius || .008 }; } }
       drawHand(j);
       const tip = j['index-finger-tip'];
-      if (tip) {                                                       // press the Collapse button with a fingertip
+      s.hot = null; toolTip(s, tip, dt);
+      if (tip && xrBtn.visible) {                                      // press the Collapse button with a fingertip
         const b = xrBtn.worldToLocal(tip.p.clone()), over = Math.abs(b.x) < xrW / 2 + .01 && Math.abs(b.y) < xrH / 2 + .01, z = b.z - tip.r * .6;
         if (over && z > -.03 && z < .05) onBtn = true;
         if (over && z < 0 && z > -.05 && s.btnZ >= 0) pressXR();
@@ -962,11 +979,12 @@ function updateXR(frame, dt, now) {
       } else s.touchWall = s.nearWall = null;
       if (smash) collectBalls(s, j, dt); else s.old = null;
       if (smash) { s.near = null; s.inside = true; }
-      else if (tip) {
+      else if (tip && globe.visible) {
         // fingertip relative to the globe, measured in globe radii
         const v = rig.worldToLocal(tip.p.clone()).sub(globe.position), gap = v.length() - R * 1.03 - tip.r * .6;
         d = v.clone().normalize(); glow = clamp(1 - gap / .07, 0, 1);
-        if (!s.near && gap < 0 && !s.inside && !s.pinch) {            // finger just touched the surface
+        if (view === 'draw' && tool !== 'spin') { if (gap < .002 && !s.pinch) { if (!s.touchPaint) { remember(); s.lastPaint = null; s.touchPaint = true; } paintLine(s, toGlobe(d)); } else if (s.touchPaint && gap > .008) { s.touchPaint = false; keep(); drawUI(); } }
+        else if (!s.near && gap < 0 && !s.inside && !s.pinch) {            // finger just touched the surface
           s.near = { start: d.clone(), last: d.clone(), t: now, drag: false, used: false }; touched = true; vYaw = vPitch = 0;
         } else if (s.near) {
           const n = s.near;
@@ -979,7 +997,8 @@ function updateXR(frame, dt, now) {
         s.inside = gap < .004;
       }
     }
-    const p = rayPose(frame, src);
+    else { s.hot = null; s.tip = null; s.uiGap = 9; }
+    const p = rayPose(frame, src), busy = toolStep(frame, src, s, p, dt); used.push([src, s]); if (s.hot) hotKey = s.hot;
     if (s.wall && p) { const h = p.grip || rayOnPhotos(p.o, p.d, true); if (h) dragPhotos(s.wall, h.y, dt); }
     if (s.wall || s.touchWall) wallHeld = true;
     if (!src.hand && src.gripSpace && src.targetRayMode === 'tracked-pointer') {
@@ -990,12 +1009,13 @@ function updateXR(frame, dt, now) {
       }
       const a = src.gamepad?.axes || [], x = Math.abs(a[2]) > .15 ? a[2] : 0, y = Math.abs(a[3]) > .15 ? a[3] : 0;
       if (y && G3.open) { G3.v = 0; scrollTo(G3.scroll + y * dt * G3.h * 1.8); }
-      if (x && !smash) { touched = true; spin(x * dt * 1.8, 0); }
+      if (x && !smash && globe.visible) { touched = true; spin(x * dt * 1.8, 0); }
     }
     if (s.pinch && p) pinching.push([s.pinch, grab(p, s.pinch.reach)]);
     if (s.near || s.pinch) holding = true;
     // far away: aim with a ray of pluses
-    if (p && src.targetRayMode === 'tracked-pointer' && !(s.tipGap < .09) && rayOnButton(p)) { onBtn = true; drawRay(p.o, p.d, p.o.distanceTo(xrBtn.getWorldPosition(V()))); }
+    if (busy) {}
+    else if (p && src.targetRayMode === 'tracked-pointer' && !(s.tipGap < .09) && rayOnButton(p)) { onBtn = true; drawRay(p.o, p.d, p.o.distanceTo(xrBtn.getWorldPosition(V()))); }
     else if (p && src.targetRayMode === 'tracked-pointer' && !s.nearWall && rayOnPhotos(p.o, p.d)) drawRay(p.o, p.d, rayOnPhotos(p.o, p.d).t);
     else if (smash && p && !src.hand) {
       const o = globe.worldToLocal(p.o.clone()), dl = p.d.clone().transformDirection(globe.matrixWorld.clone().invert());
@@ -1025,6 +1045,8 @@ function updateXR(frame, dt, now) {
     }
   }
   if (G3.held !== wallHeld) G3.held = wallHeld;
+  if (view === 'build') toolHands(frame, used);
+  heat(hotKey);
   if (onBtn !== xrHot) { xrHot = onBtn; drawButton(); }
   if (smash) { for (const b of balls) hitWithBall(b.p, b.r, b.v); pushLoose(); }
   hands.done(); rays.done();
@@ -1041,6 +1063,431 @@ function collectBalls(s, j, dt) {                    // every joint, and the mid
   s.old = now;
 }
 
+/* ═════════ ENVIRONMENTS: build places from shapes, make your own countries ═════════ */
+const PALETTE = ['#16267a','#3a5bd0','#58b4e8','#1f8f5f','#8cc152','#f2b632','#ff4a1c','#c81e4a','#f08bb4','#7d4cc2','#8a5a3b','#8b93a7'];
+const PAL = PALETTE.map(linear), OWN = 2000, KEY = 'plus-earth-worlds';
+let view = 'earth', world = null, serial = 0, worlds = [], gone = [];           // view: earth, menu, name, draw, build
+const owner = new Int16Array(SHELL).fill(-1), byId = id => worlds.find(w => w.n === id - OWN);
+const isOwn = id => id >= OWN && id < 5000;
+
+/* ── saving ── */
+const packCells = set => { const a = [...set].sort((x, y) => x - y), out = []; for (let i = 0; i < a.length;) { let j = i; while (a[j + 1] === a[j] + 1) j++; out.push(a[i].toString(36) + (j > i ? '.' + (j - i).toString(36) : '')); i = j + 1; } return out.join(' '); };
+const openCells = s => { const set = new Set(); for (const t of (s || '').split(' ')) { if (!t) continue; const [a, b] = t.split('.'), from = parseInt(a, 36), n = b ? parseInt(b, 36) : 0; for (let i = 0; i <= n; i++) if (from + i < SHELL) set.add(from + i); } return set; };
+const packWorld = w => ({ id: w.id, name: w.name, kind: w.kind, c: w.c, cells: packCells(w.cells), shapes: w.shapes.map(({ t, p, q, s, c }) => ({ t, p: p.map(r3), q: q.map(r3), s: s.map(r3), c })) });
+const r3 = x => Math.round(x * 1000) / 1000;
+const num = (a, n, d) => Array.isArray(a) && a.length === n && a.every(Number.isFinite) ? a.slice() : d;
+function unpackWorld(o) {
+  if (!o || typeof o.name !== 'string') return null;
+  const col = c => Number.isInteger(c) && PAL[c] ? c : 0;
+  return { n: serial++, id: String(o.id), name: o.name.slice(0, 24), kind: o.kind === 'country' ? 'country' : 'place', c: col(o.c), cells: openCells(String(o.cells || '')),
+    shapes: (Array.isArray(o.shapes) ? o.shapes : []).filter(s => SHAPES[s?.t]).slice(0, 150).map(s => ({ t: s.t, p: num(s.p, 3, [0,.5,0]), q: num(s.q, 4, [0,0,0,1]), s: num(s.s, 3, [1,1,1]).map(v => clamp(v, .1, 30)), c: col(s.c) })) };
+}
+function saveWorlds() {
+  try { localStorage.setItem(KEY, JSON.stringify({ worlds: worlds.map(packWorld), gone })); }
+  catch { live.textContent = 'This browser did not save your work. Use Save file.'; }
+}
+function claimAll() { owner.fill(-1); for (const w of worlds) for (const i of w.cells) owner[i] = w.n; for (let i = 0; i < SHELL; i++) if (owner[i] >= 0) paintCell(i); earthDirty = true; }
+async function loadWorlds() {
+  let mine = {}; try { mine = JSON.parse(localStorage.getItem(KEY)) || {}; } catch {}
+  gone = Array.isArray(mine.gone) ? mine.gone : [];
+  worlds = (Array.isArray(mine.worlds) ? mine.worlds : []).map(unpackWorld).filter(Boolean); claimAll(); if (view === 'menu') drawUI();
+  try {                                              // worlds.json next to index.html is shared with every visitor
+    const r = await fetch('worlds.json', { cache: 'no-cache' }); if (!r.ok) return;
+    const list = (await r.json()).worlds; if (!Array.isArray(list)) return;
+    const have = new Set([...worlds.map(w => w.id), ...gone]);
+    worlds = list.filter(o => o && !have.has(String(o.id))).map(unpackWorld).filter(Boolean).concat(worlds); claimAll(); if (view === 'menu') drawUI();
+  } catch {}
+}
+function saveFile() {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ worlds: worlds.map(packWorld) })], { type: 'application/json' }));
+  a.download = 'worlds.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ── painting countries onto the globe ── */
+let earthDirty = false, tool = 'paint', brush = 1; const BRUSH = [1.1, 2.6, 5.5];
+function paintCell(i) {                              // give one plus of the globe its look back
+  const w = worlds.find(w => w.n === owner[i]) || (world?.n === owner[i] ? world : null), land = w || ids[i] < WATER, h = land ? 1.014 : 1, j = i * 3;
+  const col = w ? PAL[w.c] : land ? LIN.land[DATA.c[ids[i]][8] % 3] : LIN.ocean;
+  for (let k = 0; k < 3; k++) { home[j + k] = homeN[j + k] * h; if (!S[i]) P[j + k] = home[j + k]; ea.iCol.array[j + k] = col[k]; }
+  ea.iSize.array[i] = land ? .0076 : .0052; ea.iId.array[i] = w ? OWN + w.n : ids[i]; earthDirty = true;
+}
+const cellAt = d => { const lat = Math.asin(clamp(d.y, -1, 1)) / RAD, lon = Math.atan2(d.x, d.z) / RAD, r = clamp(Math.floor(lat + 90), 0, 179), n = rowLen[r]; return rowStart[r] + clamp(Math.floor((lon + 180) / 360 * n), 0, n - 1); };
+function paintAt(d) {
+  const c = Math.cos(BRUSH[brush] * RAD), lat = Math.asin(clamp(d.y, -1, 1)) / RAD, r0 = Math.max(0, Math.floor(lat - 7 + 90)), r1 = Math.min(179, Math.floor(lat + 7 + 90));
+  for (let i = rowStart[r0]; i < rowStart[r1] + rowLen[r1]; i++) {
+    const j = i * 3; if (homeN[j]*d.x + homeN[j+1]*d.y + homeN[j+2]*d.z < c && i !== cellAt(d)) continue;
+    if (tool === 'paint') { if (owner[i] !== world.n) { world.cells.add(i); owner[i] = world.n; paintCell(i); } }
+    else if (world.cells.delete(i)) { owner[i] = worlds.reduce((n, w) => w !== world && w.cells.has(i) ? w.n : n, -1); paintCell(i); }
+  }
+}
+function paintLine(s, d) {                           // no gaps when the hand moves fast
+  const a = s.lastPaint, n = a ? Math.min(40, Math.ceil(a.angleTo(d) / (BRUSH[brush] * RAD))) : 1;
+  for (let i = 1; i <= n; i++) paintAt(a ? a.clone().lerp(d, i / n).normalize() : d); s.lastPaint = d.clone();
+}
+function fillHoles() {                               // everything the outline encloses becomes part of the country
+  const seen = new Uint8Array(SHELL), groups = [];
+  const rowOf = i => { let a = 0, b = 179; while (a < b) { const m = a + b + 1 >> 1; rowStart[m] <= i ? a = m : b = m - 1; } return a; };
+  for (let s = 0; s < SHELL; s++) {
+    if (seen[s] || world.cells.has(s)) continue; const g = [s]; seen[s] = 1;
+    for (let q = 0; q < g.length; q++) {
+      const i = g[q], r = rowOf(i), n = rowLen[r], k = i - rowStart[r], near = [rowStart[r] + (k + 1) % n, rowStart[r] + (k + n - 1) % n];
+      for (const o of [r - 1, r + 1]) if (o >= 0 && o < 180) near.push(rowStart[o] + Math.min(rowLen[o] - 1, Math.floor((k + .5) / n * rowLen[o])));
+      for (const m of near) if (!seen[m] && !world.cells.has(m)) { seen[m] = 1; g.push(m); }
+    }
+    groups.push(g);
+  }
+  groups.sort((a, b) => b.length - a.length).slice(1).forEach(g => g.forEach(i => { world.cells.add(i); owner[i] = world.n; paintCell(i); }));
+}
+function setCells(set) {
+  const old = world.cells; world.cells = set;
+  for (const i of new Set([...old, ...set])) { owner[i] = set.has(i) ? world.n : worlds.reduce((n, w) => w !== world && w.cells.has(i) ? w.n : n, -1); paintCell(i); }
+}
+const centreOf = w => { const c = V(); for (const i of w.cells) c.add(V(homeN[i*3], homeN[i*3+1], homeN[i*3+2])); return c.lengthSq() > 1e-6 ? c.normalize() : V(0, 0, 1); };
+const kmOf = w => Math.round(w.cells.size * 510072000 / SHELL / 100) * 100;
+
+/* ── facts and pictures made automatically from the name, the shape and what was built ── */
+function rngOf(text) { let h = 2166136261; for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return () => { h = Math.imul(h ^ h >>> 15, 2246822507); h = Math.imul(h ^ h >>> 13, 3266489909); h ^= h >>> 16; return (h >>> 0) / 4294967296; }; }
+const pickOf = (r, a) => a[Math.floor(r() * a.length)];
+function inventName(r = Math.random) { const s = pickOf(r, ['Ar','Bel','Cor','Dra','El','Fa','Gal','Hol','Is','Jor','Kal','Lu','Mar','Nor','Or','Pel','Quo','Ras','Sol','Tar','Ul','Val','Wes','Zan']) + pickOf(r, ['a','e','i','o','u','an','en','or','il']) + pickOf(r, ['dia','land','mar','nia','ria','stan','via','wick','thia','lor','vell']); return s; }
+function describeOwn(w, d) {
+  const r = rngOf(w.id + w.name), stem = w.name.replace(/(ia|land|stan|a|e|o)$/i, '') || w.name, cap = pickOf(r, [`New ${stem}`, `${stem} City`, `Port ${stem}`, `${stem}ville`, `Saint ${stem}`]), km = kmOf(w), n = Math.round(km * (4 + r() * 90) / 1000) * 1000;
+  return { title: w.name, sub: 'Your own country', text: '', rows: [['Capital', cap], ['People', people(Math.max(n, 1000))], ['Area', km.toLocaleString('en-US') + ' sq km'], ['Money', stem + pickOf(r, [' crown', ' dollar', ' coin', ' plus'])],
+    ['Built', w.shapes.length ? w.shapes.length + (w.shapes.length === 1 ? ' shape' : ' shapes') : 'Nothing yet'], ['Tapped', coords(Math.asin(clamp(d.y, -1, 1)) / RAD, Math.atan2(d.x, d.z) / RAD)]] };
+}
+const PW = 396, PH = 264, css = (hex, l = 0) => { const c = new THREE.Color(hex); if (l > 0) c.lerp(new THREE.Color('#fff'), l); else c.lerp(new THREE.Color('#0a1030'), -l); return '#' + c.getHexString(); };
+function sheet(fn) { const c = document.createElement('canvas'); c.width = PW; c.height = PH; fn(c.getContext('2d')); return c; }
+function drawFlag(g, w, r) {
+  const a = PALETTE[w.c], b = PALETTE[(w.c + 1 + Math.floor(r() * 11)) % 12], white = '#fbfbff', kind = Math.floor(r() * 5); g.fillStyle = a; g.fillRect(0, 0, PW, PH);
+  if (kind === 0) { g.fillStyle = white; g.fillRect(0, PH/3, PW, PH/3); g.fillStyle = b; g.fillRect(0, PH*2/3, PW, PH/3 + 1); }
+  else if (kind === 1) { g.fillStyle = white; g.fillRect(PW/3, 0, PW/3, PH); g.fillStyle = b; g.fillRect(PW*2/3, 0, PW/3 + 1, PH); }
+  else if (kind === 2) { g.fillStyle = white; g.fillRect(PW*.28, 0, 54, PH); g.fillRect(0, PH/2-27, PW, 54); g.fillStyle = b; g.fillRect(PW*.28+14, 0, 26, PH); g.fillRect(0, PH/2-13, PW, 26); return; }
+  else if (kind === 3) { g.fillStyle = b; g.beginPath(); g.moveTo(0, PH); g.lineTo(PW, 0); g.lineTo(PW, PH); g.fill(); g.strokeStyle = white; g.lineWidth = 26; g.beginPath(); g.moveTo(-20, PH+13); g.lineTo(PW+20, -13); g.stroke(); }
+  else { g.fillStyle = b; g.fillRect(0, PH*.62, PW, PH); }
+  g.fillStyle = kind < 2 ? a : white; const s = 40, x = PW/2, y = PH/2; g.beginPath(); g.arc(x, y, 62, 0, 7); g.fillStyle = kind < 2 ? css(b, -.1) : white; g.fill(); g.fillStyle = kind < 2 ? white : a; g.fillRect(x-s, y-13, s*2, 26); g.fillRect(x-13, y-s, 26, s*2);
+}
+function drawMap(g, w) {
+  const c = centreOf(w), e = V().crossVectors(Math.abs(c.y) > .95 ? AX : AY, c).normalize(), n = V().crossVectors(c, e); let far = .06, t = V();
+  const at = i => t.set(homeN[i*3], homeN[i*3+1], homeN[i*3+2]);
+  for (const i of w.cells) far = Math.max(far, 1.25 * Math.hypot(at(i).dot(e), t.dot(n))); far = Math.min(far, 1);
+  const k = PH / 2 / far, s = Math.max(3, .0195 * k); g.fillStyle = '#c5d8f7'; g.fillRect(0, 0, PW, PH);
+  for (let i = 0; i < SHELL; i++) { if (at(i).dot(c) < .1) continue; const mine = w.cells.has(i); if (!mine && ids[i] >= WATER && owner[i] < 0) continue; g.fillStyle = mine ? PALETTE[w.c] : '#a3acc4'; g.fillRect(PW/2 + t.dot(e)*k - s/2, PH/2 - t.dot(n)*k - s/2, s, s); }
+}
+function drawLand(g, w, r, kind) {
+  const lat = Math.abs(Math.asin(clamp(centreOf(w).y, -1, 1)) / RAD), cold = lat > 58, hot = lat < 24, night = kind === 'city', acc = PALETTE[w.c];
+  const sky = g.createLinearGradient(0, 0, 0, PH * .75); (night ? ['#151a4a', '#5a3f86', '#ff9a5c'] : hot ? ['#3b9be0', '#a8dcf5', '#ffe9b8'] : ['#4a86d8', '#a9cdf2', '#eef4fb']).forEach((c, i) => sky.addColorStop(i / 2, c));
+  g.fillStyle = sky; g.fillRect(0, 0, PW, PH); g.fillStyle = night ? '#fff3d0' : '#fff6c8'; g.beginPath(); g.arc(60 + r() * 270, 46 + r() * 30, night ? 14 : 20, 0, 7); g.fill();
+  const ridge = (base, amp, col, rough, snow) => { const f = [r() * 9, r() * 9, r() * 9, r() * 9], y = x => base - amp * (.5 + .5 * Math.sin(x * .012 + f[0])) * (.6 + .4 * Math.sin(x * .031 + f[1])) - rough * (Math.abs(Math.sin(x * .07 + f[2])) + .4 * Math.abs(Math.sin(x * .19 + f[3])));
+    for (let x = 0; x < PW; x += 2) { const t = y(x); g.fillStyle = col; g.fillRect(x, t, 2, PH - t); if (snow && t < base - amp * .55) { g.fillStyle = '#ffffff'; g.fillRect(x, t, 2, Math.min(46, (base - amp * .5 - t) * .7) * (.7 + .3 * Math.sin(x * .5))); } } };
+  const green = cold ? '#7d95b5' : hot ? '#c99a4b' : '#3f8f5a', deep = cold ? '#dfe9f5' : hot ? '#e2bd74' : '#2c6b46';
+  if (kind === 'hills') { ridge(170, 110, cold ? '#8296bd' : hot ? '#b98a6a' : '#7288ad', 16, !hot); ridge(205, 60, css(green, .12), 7); ridge(240, 34, deep, 4);
+    if (!hot) for (let i = 0; i < 26; i++) { const x = r() * PW, y = 222 + r() * 36, h = 16 + r() * 16; g.fillStyle = css('#1e5a3c', r() * .2); g.beginPath(); g.moveTo(x, y - h); g.lineTo(x - h * .3, y); g.lineTo(x + h * .3, y); g.fill(); } }
+  if (kind === 'coast') { ridge(140, 54, cold ? '#90a5c8' : '#6d8f9c', 10, cold); const s = g.createLinearGradient(0, 138, 0, PH); s.addColorStop(0, hot ? '#36b7c9' : '#4a90c8'); s.addColorStop(1, hot ? '#0e7fa6' : '#1d4f8c'); g.fillStyle = s; g.fillRect(0, 138, PW, PH);
+    for (let i = 0; i < 70; i++) { const y = 142 + r() * 116; g.fillStyle = 'rgba(255,255,255,.4)'; g.fillRect(r() * PW, y, 6 + (y - 138) * .25, 2); }
+    g.fillStyle = cold ? '#eef3fa' : '#f1d9a0'; g.beginPath(); g.moveTo(0, PH); g.lineTo(0, 205); g.quadraticCurveTo(PW * .35, 215, PW * .6, PH); g.fill();
+    const x = 250 + r() * 80; g.fillStyle = '#5b3a29'; g.fillRect(x - 24, 176, 48, 9); g.fillStyle = acc; g.beginPath(); g.moveTo(x, 118); g.lineTo(x + 30, 170); g.lineTo(x, 170); g.fill(); g.fillStyle = '#fff'; g.beginPath(); g.moveTo(x - 4, 126); g.lineTo(x - 22, 170); g.lineTo(x - 4, 170); g.fill(); }
+  if (kind === 'city') for (let layer = 0; layer < 3; layer++) for (let x = -10; x < PW;) { const bw = 20 + r() * 26, h = (120 - layer * 24) * (.45 + r() * .75), y = 214 + layer * 18 - h, col = css(layer === 1 && r() < .35 ? acc : '#2b2f63', layer === 0 ? .25 : -layer * .22); g.fillStyle = col; g.fillRect(x, y, bw, PH);
+    g.fillStyle = '#ffd98a'; for (let a = x + 4; a < x + bw - 5; a += 7) for (let b = y + 6; b < PH; b += 9) if (r() < .42) g.fillRect(a, b, 3.4, 4.6); x += bw + 2; }
+}
+function solidOf(s, mat) { const m = new THREE.Mesh(SHAPES[s.t].geo, mat); m.scale.set(...s.s); m.position.set(...s.p); m.quaternion.set(...s.q); return m; }
+function snapWorld(w, turn) {                        // photograph what was built, from the front, back, side or above
+  const sc = new THREE.Scene(), cam = new THREE.PerspectiveCamera(38, PW / PH, .05, 400), box = new THREE.Box3(), trash = [];
+  sc.background = new THREE.Color('#bcd8f5'); sc.add(new THREE.HemisphereLight('#ffffff', '#9fb0cc', 2)); const sun = new THREE.DirectionalLight('#fff4e0', 2.4); sun.position.set(4, 8, 5); sc.add(sun);
+  for (const s of w.shapes) { const mat = new THREE.MeshLambertMaterial({ color: PALETTE[s.c] }); trash.push(mat); const o = solidOf(s, mat); o.updateMatrixWorld(); box.expandByObject(o); sc.add(o); }
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(150, 40), new THREE.MeshLambertMaterial({ color: css(PALETTE[w.c], .72) })); floor.rotation.x = -Math.PI / 2; floor.position.y = Math.min(0, box.min.y) - .01; sc.add(floor); trash.push(floor.geometry, floor.material);
+  const mid = box.getCenter(V()), rad = Math.max(1, box.getSize(V()).length() / 2), up = turn.up || .35; cam.position.set(Math.sin(turn.a) * Math.cos(up), Math.sin(up), Math.cos(turn.a) * Math.cos(up)).multiplyScalar(rad * 2.5 * (turn.zoom || 1)).add(mid); cam.position.y = Math.max(.3, cam.position.y); cam.lookAt(mid);
+  const rt = new THREE.WebGLRenderTarget(PW, PH, { samples: 4 }), px = new Uint8Array(PW * PH * 4), old = renderer.getRenderTarget(), xr = renderer.xr.enabled;
+  renderer.xr.enabled = false; renderer.setRenderTarget(rt); renderer.render(sc, cam); renderer.readRenderTargetPixels(rt, 0, 0, PW, PH, px); renderer.setRenderTarget(old); renderer.xr.enabled = xr; rt.dispose(); trash.forEach(t => t.dispose());
+  return sheet(g => { const im = g.createImageData(PW, PH); for (let y = 0; y < PH; y++) for (let x = 0; x < PW; x++) { const a = ((PH - 1 - y) * PW + x) * 4, b = (y * PW + x) * 4; for (let k = 0; k < 3; k++) im.data[b + k] = 255 * Math.pow(px[a + k] / 255, 1 / 2.2); im.data[b + 3] = 255; } g.putImageData(im, 0, 0); });
+}
+function autoPhotos(w) {
+  if (w.pics) return w.pics; const r = rngOf(w.id + w.name + 'pics'), out = [], add = (title, canvas) => out.push({ title, canvas, w: PW, h: PH, by: 'Made automatically', license: '' });
+  if (w.shapes.length) { add(`Welcome to ${w.name}`, snapWorld(w, { a: .5 })); add(`${w.name} from the other side`, snapWorld(w, { a: 3.6, up: .22 })); add(`${w.name} from above`, snapWorld(w, { a: -.7, up: 1.05 })); add(`A closer look at ${w.name}`, snapWorld(w, { a: -.9, up: .16, zoom: .62 })); }
+  if (w.cells.size) add(`Map of ${w.name}`, sheet(g => drawMap(g, w)));
+  add(`Flag of ${w.name}`, sheet(g => drawFlag(g, w, r)));
+  if (w.cells.size) for (const [k, t] of [['hills', 'Nature in '], ['coast', 'The coast of '], ['city', 'The capital of ']]) add(t + w.name, sheet(g => drawLand(g, w, r, k)));
+  return w.pics = out;
+}
+
+/* ── shapes: each fits a 1 x 1 x 1 box; patches give point and normal for u, v from 0 to 1 ── */
+const TAU = Math.PI * 2, C = Math.cos, Z = Math.sin;
+const cap = (y, r = .5) => [(u, v) => [C(u*TAU)*r*v, y, Z(u*TAU)*r*v], () => [0, Math.sign(y), 0]];
+const flat = (o, a, b, n) => [(u, v) => [0,1,2].map(i => o[i] + a[i]*u + b[i]*v), () => n];
+const h5 = .5, boxSides = [flat([-h5,-h5,h5],[1,0,0],[0,1,0],[0,0,1]), flat([-h5,-h5,-h5],[1,0,0],[0,1,0],[0,0,-1]), flat([h5,-h5,-h5],[0,0,1],[0,1,0],[1,0,0]), flat([-h5,-h5,-h5],[0,0,1],[0,1,0],[-1,0,0]), flat([-h5,h5,-h5],[1,0,0],[0,0,1],[0,1,0]), flat([-h5,-h5,-h5],[1,0,0],[0,0,1],[0,-1,0])];
+const wedgeGeo = () => { const g = new THREE.BufferGeometry(), a=[-h5,-h5,h5], b=[h5,-h5,h5], c=[h5,-h5,-h5], d=[-h5,-h5,-h5], e=[-h5,h5,-h5], f=[h5,h5,-h5]; g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([a,b,f, a,f,e, b,c,f, a,e,d, d,e,f, d,f,c, a,d,c, a,c,b].flat(2)), 3)); g.computeVertexNormals(); return g; };
+const cone4 = () => new THREE.ConeGeometry(Math.SQRT1_2, 1, 4).toNonIndexed().rotateY(Math.PI / 4), pyr = () => { const g = cone4(); g.computeVertexNormals(); return g; };
+const domeGeo = () => { const g = new THREE.SphereGeometry(.5, 28, 12, 0, TAU, 0, Math.PI / 2).toNonIndexed(), c = new THREE.CircleGeometry(.5, 28).rotateX(Math.PI / 2).toNonIndexed(), p = [...g.attributes.position.array, ...c.attributes.position.array], n = [...g.attributes.normal.array, ...c.attributes.normal.array], o = new THREE.BufferGeometry(); o.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); o.setAttribute('normal', new THREE.Float32BufferAttribute(n, 3)); return o.scale(1, 2, 1).translate(0, -.5, 0); };
+const SHAPES = {
+  cube: { label: 'Cube', geo: new THREE.BoxGeometry(), at: boxSides },
+  cylinder: { label: 'Cylinder', geo: new THREE.CylinderGeometry(.5, .5, 1, 36), at: [[(u, v) => [C(u*TAU)*.5, v-.5, Z(u*TAU)*.5], u => [C(u*TAU), 0, Z(u*TAU)]], cap(.5), cap(-.5)] },
+  sphere: { label: 'UV Sphere', geo: new THREE.SphereGeometry(.5, 36, 24), at: [[(u, v) => [C(u*TAU)*Z(v*Math.PI)*.5, -C(v*Math.PI)*.5, Z(u*TAU)*Z(v*Math.PI)*.5], (u, v) => [C(u*TAU)*Z(v*Math.PI), -C(v*Math.PI), Z(u*TAU)*Z(v*Math.PI)]]] },
+  cone: { label: 'Cone', geo: new THREE.ConeGeometry(.5, 1, 36), at: [[(u, v) => [C(u*TAU)*.5*(1-v), v-.5, Z(u*TAU)*.5*(1-v)], u => [C(u*TAU), .5, Z(u*TAU)]], cap(-.5)] },
+  torus: { label: 'Torus', geo: new THREE.TorusGeometry(.35, .15, 16, 40).rotateX(Math.PI / 2).scale(1, 1, 1), at: [[(u, v) => { const r = .35 + .15*C(v*TAU); return [C(u*TAU)*r, .15*Z(v*TAU), Z(u*TAU)*r]; }, (u, v) => [C(u*TAU)*C(v*TAU), Z(v*TAU), Z(u*TAU)*C(v*TAU)]]] },
+  pyramid: { label: 'Pyramid', geo: pyr(), at: [[0,0,1],[1,0,0],[0,0,-1],[-1,0,0]].map(([x,,z]) => [(u, v) => { const k = .5*(1-v), a = (u*2-1)*k; return [x*k + (x ? 0 : a), v-.5, z*k + (z ? 0 : a)]; }, () => [x, .5, z]]).concat([flat([-h5,-h5,-h5],[1,0,0],[0,0,1],[0,-1,0])]) },
+  wedge: { label: 'Ramp', geo: wedgeGeo(), at: [flat([-h5,-h5,h5],[1,0,0],[0,1,-1],[0,1,1]), flat([-h5,-h5,-h5],[1,0,0],[0,1,0],[0,0,-1]), flat([-h5,-h5,-h5],[1,0,0],[0,0,1],[0,-1,0]), ...[-1,1].map(s => [(u, v) => [s*.5, v-.5, -.5 + u*(1-v)], () => [s,0,0]])] },
+  capsule: { label: 'Capsule', geo: new THREE.CapsuleGeometry(.25, .5, 12, 28).scale(2, 1, 2), at: [[(u, v) => [C(u*TAU)*.5, (v-.5)*.5, Z(u*TAU)*.5], u => [C(u*TAU), 0, Z(u*TAU)]], ...[1,-1].map(s => [(u, v) => [C(u*TAU)*.5*C(v*Math.PI/2), s*(.25+.25*Z(v*Math.PI/2)), Z(u*TAU)*.5*C(v*Math.PI/2)], (u, v) => [C(u*TAU)*C(v*Math.PI/2)*.5, s*Z(v*Math.PI/2), Z(u*TAU)*C(v*Math.PI/2)*.5]])] },
+  dome: { label: 'Dome', geo: domeGeo(), at: [[(u, v) => [C(u*TAU)*.5*C(v*Math.PI/2), Z(v*Math.PI/2)-.5, Z(u*TAU)*.5*C(v*Math.PI/2)], (u, v) => [C(u*TAU)*C(v*Math.PI/2)*2, Z(v*Math.PI/2), Z(u*TAU)*C(v*Math.PI/2)*2]], cap(-.5)] },
+  plane: { label: 'Plate', geo: new THREE.BoxGeometry(), at: boxSides, size: [2, .1, 2] },
+};
+SHAPES.torus.lift = .15;                             // a ring is only .3 high inside its box
+function samplePatch([f, n], s, gap, put) {          // rows and columns of evenly spaced pluses
+  const P3 = (u, v) => { const p = f(u, v); return [p[0]*s[0], p[1]*s[1], p[2]*s[2]]; }, D = (a, b) => Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]);
+  let tall = 0; for (const u of [0, .25, .5, .75]) { let l = 0; for (let k = 0; k < 16; k++) l += D(P3(u, k/16), P3(u, (k+1)/16)); tall = Math.max(tall, l); }
+  const rows = Math.max(1, Math.round(tall / gap));
+  for (let r = 0; r < rows; r++) {
+    const v = (r + .5) / rows, cum = [0]; for (let k = 0; k < 24; k++) cum.push(cum[k] + D(P3(k/24, v), P3((k+1)/24, v)));
+    const len = cum[24], cols = Math.max(1, Math.round(len / gap)); let k = 0;
+    for (let c = 0; c < cols; c++) { const want = (c + .5) / cols * len; while (k < 23 && cum[k+1] < want) k++; const u = (k + (want - cum[k]) / (cum[k+1] - cum[k] || 1)) / 24, m = n(u, v), l = Math.hypot(m[0]/s[0], m[1]/s[1], m[2]/s[2]) || 1; put(P3(u, v), [m[0]/s[0]/l, m[1]/s[1]/l, m[2]/s[2]/l]); }
+  }
+}
+
+/* ── the building space ── */
+const bld = new THREE.Group(), shapeGroup = new THREE.Group(); bld.visible = false; scene.add(bld); bld.add(shapeGroup);
+const whiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff }), ground = new Pluses(700), frame = new Pluses(900); bld.add(ground, frame);
+for (let x = -12; x <= 12; x++) for (let z = -12; z <= 12; z++) ground.add(x * .75, 0, z * .75, 0, 1, 0, x % 4 || z % 4 ? .05 : .11, x % 4 || z % 4 ? LIN.ocean : LIN.soft); ground.done();
+let sel = null, editTool = 'move', history = [], inside = false, orbit = { a: .6, up: .5, d: 15, x: 0, y: .6, z: 0 };
+const POOL = 760, spare = [];
+function dress(s) {                                  // (re)build the pluses of one shape
+  let g = s.view; if (!g) { g = s.view = new THREE.Group(); g.dots = spare.pop() || new Pluses(POOL); g.dots.u.uSun.value = 1; g.solid = new THREE.Mesh(SHAPES[s.t].geo, whiteMat); g.solid.shape = s; g.add(g.dots, g.solid); shapeGroup.add(g); }
+  g.solid.scale.set(...s.s.map(v => Math.max(v * .97, v - .05)));
+  let gap = .125, n = 0; const count = q => { n = 0; for (const a of SHAPES[s.t].at) samplePatch(a, s.s, q, () => n++); return n; };
+  while (count(gap) > POOL - 10) gap *= 1.12; if (n < 90) gap = Math.max(.03, gap * Math.sqrt(n / 90)); while (count(gap) > POOL - 10) gap *= 1.12;
+  g.dots.clear(); for (const a of SHAPES[s.t].at) samplePatch(a, s.s, gap, (p, m) => g.dots.add(...p, ...m, gap * .41, PAL[s.c])); g.dots.done();
+  g.position.set(...s.p); g.quaternion.set(...s.q); g.updateMatrixWorld();
+}
+function undress(s) { if (!s.view) return; shapeGroup.remove(s.view); s.view.remove(s.view.dots); spare.push(s.view.dots); s.view = null; }
+function showSel() {
+  frame.clear(); frame.visible = !!sel; if (!sel) return frame.done();
+  const e = sel.s.map(v => v / 2 + .05), gap = Math.max(.12, Math.max(...sel.s) / 40), sz = gap * .34;
+  for (let ax = 0; ax < 3; ax++) for (const a of [-1, 1]) for (const b of [-1, 1]) { const n = Math.max(2, Math.round(e[ax] * 2 / gap)); for (let i = 0; i <= n; i++) { const p = [0,0,0], o = [0,1,2].filter(k => k !== ax); p[ax] = (i / n * 2 - 1) * e[ax]; p[o[0]] = a * e[o[0]]; p[o[1]] = b * e[o[1]]; frame.add(...p, 0, 0, 1, sz, LIN.accent); } }
+  frame.done(); followSel();
+}
+function followSel() { if (sel?.view) { frame.position.copy(sel.view.position); frame.quaternion.copy(sel.view.quaternion); } }
+function syncShape(s) { s.view.position.toArray(s.p); s.p = s.p.map(r3); s.q = s.view.quaternion.toArray(); followSel(); }
+const bareShape = s => ({ t: s.t, p: s.p.slice(), q: s.q.slice(), s: s.s.slice(), c: s.c });
+function remember() { history.push(view === 'draw' ? new Set(world.cells) : { c: world.c, shapes: world.shapes.map(bareShape), sel: world.shapes.indexOf(sel) }); if (history.length > 40) history.shift(); world.pics = null; }
+function undo() {
+  const h = history.pop(); if (!h) return; world.pics = null;
+  if (h instanceof Set) setCells(h); else { world.shapes.forEach(undress); world.shapes = h.shapes; world.shapes.forEach(dress); sel = world.shapes[h.sel] || null; showSel(); }
+  keep(); drawUI();
+}
+function keep() { if (!worlds.includes(world)) worlds.push(world); world.pics = null; saveWorlds(); }
+const axesOf = q => [AX, AY, V(0,0,1)].map(a => a.clone().applyQuaternion(q));
+const reachOf = (s, n) => axesOf(s.view ? s.view.quaternion : new THREE.Quaternion(...s.q)).reduce((t, a, i) => t + Math.abs(a.dot(n)) * s.s[i] * (i === 1 && SHAPES[s.t].lift ? SHAPES[s.t].lift : .5), 0);
+function addShape(t) {
+  if (world.shapes.length >= 120) { live.textContent = 'This environment is full.'; return; }
+  remember(); const size = (SHAPES[t].size || [1, 1, 1]).slice(); let x = 0, z = 0;
+  for (let i = 0; i < 80; i++) { const a = i * 2.4, r = .85 * Math.sqrt(i); x = Math.round(C(a) * r * 4) / 4; z = Math.round(Z(a) * r * 4) / 4; if (!world.shapes.some(s => Math.abs(s.p[0] - x) < (s.s[0] + size[0]) / 2 && Math.abs(s.p[2] - z) < (s.s[2] + size[2]) / 2)) break; }
+  const s = { t, p: [x, size[1] * (SHAPES[t].lift || .5), z], q: [0,0,0,1], s: size, c: [1,6,3,5,9,2,7,4,8,10][world.shapes.length % 10] };
+  world.shapes.push(s); dress(s); sel = s; showSel(); keep(); drawUI(); live.textContent = SHAPES[t].label + ' added.';
+}
+function resize(s, f) { const y0 = reachOf(s, AY); s.s = f(s.s).map(v => clamp(v, .1, 30)); s.view.position.y += reachOf(s, AY) - y0; dress(Object.assign(s, { p: s.view.position.toArray() })); showSel(); }
+function removeSel() { if (!sel) return; remember(); undress(sel); world.shapes.splice(world.shapes.indexOf(sel), 1); sel = null; showSel(); keep(); drawUI(); }
+function copySel() { if (!sel || world.shapes.length >= 120) return; remember(); const s = bareShape(sel); s.p[0] += Math.max(.25, reachOf(sel, AX) * 2); world.shapes.push(s); dress(s); sel = s; showSel(); keep(); drawUI(); }
+const caster = new THREE.Raycaster();
+function rayShape(o, d, skip) {                      // first shape on a ray, in world space
+  caster.set(o, d); caster.far = 400; const h = caster.intersectObjects(world.shapes.filter(s => s !== skip).map(s => s.view.solid), false)[0]; if (!h) return null;
+  return { s: h.object.shape, t: h.distance, p: h.point, n: h.face.normal.clone().divide(h.object.scale).normalize().applyQuaternion(h.object.getWorldQuaternion(new THREE.Quaternion())) };
+}
+function rayFloor(o, d) { const a = bld.worldToLocal(o.clone()), b = bld.worldToLocal(o.clone().add(d)).sub(a); if (b.y >= -1e-5) return null; const t = -a.y / b.y; return t > 0 ? a.addScaledVector(b, t) : null; }
+
+/* ── one menu for screen and headset, drawn in pluses ── */
+const uiG = new THREE.Group(), uiDots = new Pluses(12000), uiBack = new THREE.Mesh(quad, whiteMat); uiG.add(uiBack, uiDots); uiDots.position.z = .0012; scene.add(camera); camera.add(uiG);
+let uiBtns = [], uiW = 100, uiH = 100, uiHot = null, page = 0, sure = null, nameText = '', nameDone = null, dotPx = .001;
+const B = (l, fn, on = false, more = {}) => ({ l, fn, on, ...more }), say = (t, col = LIN.ink, s = 1) => ({ t, col, s }), rowOf = (...b) => ({ row: b });
+function uiSpec() {
+  const xr = renderer.xr.isPresenting, swatches = (now, fn) => rowOf(...PAL.map((c, i) => ({ sw: c, on: i === now, l: 'colour' + i, fn: () => fn(i) })));
+  if (view === 'earth') return xr && mode === 'off' ? { w: 82, items: [rowOf(B('Environments', () => setView('menu'))), ...(isOwn(selected) && byId(selected) ? [rowOf(B('Go there', () => openBuild(byId(selected), true)))] : [])] } : null;
+  if (view === 'menu') {
+    const per = 4, pages = Math.max(1, Math.ceil(worlds.length / per)); page = Math.min(page, pages - 1);
+    return { w: 186, items: [say('Environments', LIN.ink, 2), say('Build a place from shapes, or make your own country and draw it on the Earth.', LIN.accent), { gap: 4 },
+      rowOf(B('+ New country', () => startNew('country'), true), B('+ New place', () => startNew('place'), true)), { gap: 6 },
+      ...(worlds.length ? [] : [say('Nothing here yet.', LIN.soft)]),
+      ...worlds.slice().reverse().slice(page * per, page * per + per).flatMap(w => [say(w.name + (w.cells.size ? '' : '  (not on the Earth)'), PAL[w.c]), rowOf(...(w.cells.size ? [B('Show', () => showOwn(w), false, { k: 's' + w.n })] : []), B('Build', () => openBuild(w), false, { k: 'b' + w.n }), B('Draw', () => openDraw(w), false, { k: 'd' + w.n }), B('Name', () => askName(w), false, { k: 'n' + w.n }), B(sure === w ? 'Sure?' : 'Delete', () => dropWorld(w), sure === w, { k: 'x' + w.n }))]),
+      { gap: 4 }, rowOf(...(pages > 1 ? [B('More', () => { page = (page + 1) % pages; drawUI(); })] : []), ...(worlds.length && !xr ? [B('Save file', saveFile)] : []), B('Back to Earth', () => setView('earth')))] };
+  }
+  if (view === 'name') return { w: 146, items: [say(world.kind === 'country' ? 'Name your country' : 'Name your place', LIN.ink, 1.4), { gap: 3 }, say((nameText || '') + '_', LIN.accent, nameText.length > 11 ? 1 : 1.6), { gap: 3 },
+    ...['QWERTYUIOP', 'ASDFGHJKL', "ZXCVBNM-'"].map(r => ({ row: [...r].map(c => B(/[ -]$|^$/.test(nameText) ? c : c.toLowerCase(), () => typeName(/[ -]$|^$/.test(nameText) ? c : c.toLowerCase()), false, { pad: 3, w: 13, k: c })), gap: 1 })),
+    rowOf(B('Space', () => typeName(' ')), B('Erase', () => typeName(null))), rowOf(B('Surprise me', () => { nameText = inventName(); drawUI(); }), B('Back', () => setView('menu'))), rowOf(B('OK', nameOK, !!nameText.trim()))] };
+  if (view === 'draw') { const km = kmOf(world); return { w: 174, items: [say(world.name, LIN.ink, world.name.length > 12 ? 1.2 : 1.8), say(world.cells.size ? km.toLocaleString('en-US') + ' sq km' : xr ? 'Touch the Earth to draw your country.' : 'Drag on the Earth to draw your country.', LIN.accent), { gap: 4 },
+    rowOf(...[['paint', 'Draw'], ['erase', 'Erase'], ['spin', 'Spin']].map(([k, l]) => B(l, () => { tool = k; drawUI(); }, tool === k))), say('Size', LIN.soft), rowOf(...['Small', 'Medium', 'Large'].map((l, i) => B(l, () => { brush = i; drawUI(); }, brush === i))),
+    say('Colour', LIN.soft), swatches(world.c, i => { world.c = i; world.cells.forEach(paintCell); keep(); drawUI(); }), rowOf(B('Fill inside', () => { remember(); fillHoles(); keep(); drawUI(); }), B('Undo', undo)), rowOf(B('Clear', () => { remember(); setCells(new Set()); keep(); drawUI(); }), B('Build', () => openBuild(world))), rowOf(B('Done', () => { keep(); world.cells.size ? showOwn(world) : setView('menu'); }, true))] }; }
+  if (view === 'build') { const step = (l, i) => [{ lab: l }, B('-', () => stretch(i, -1), false, { k: '-' + i, w: 15 }), B('+', () => stretch(i, 1), false, { k: '+' + i, w: 15 })];
+    return { w: 168, items: [say(world.name, LIN.ink, world.name.length > 13 ? 1 : 1.6), say(sel ? SHAPES[sel.t].label + ' selected' : world.shapes.length ? (xr ? 'Grab a shape to move it.' : 'Click a shape to change it.') : 'Press a shape to add it.', LIN.accent), { gap: 3 },
+      rowOf(...Object.entries(SHAPES).map(([k, s]) => B(s.label, () => addShape(k), false, { pad: 3 }))),
+      ...(sel ? [...(xr ? [] : [say('Drag to', LIN.soft), rowOf(...[['move', 'Move'], ['lift', 'Lift'], ['turn', 'Turn'], ['size', 'Size']].map(([k, l]) => B(l, () => { editTool = k; drawUI(); }, editTool === k)))]),
+        rowOf(...step('Wide', 0), ...step('Tall', 1)), rowOf(...step('Deep', 2), ...step('All', 3)), ...(xr ? [rowOf(B('Turn', () => turnSel(AY)), B('Tip over', () => turnSel(AX)))] : []),
+        swatches(sel.c, i => { remember(); sel.c = i; dress(sel); keep(); drawUI(); }), rowOf(B('Copy', copySel), B('Delete', removeSel))] : []),
+      { gap: 3 }, rowOf(B('Undo', undo), ...(xr ? [B(inside ? 'Make small' : 'Go inside', () => { setInside(!inside); drawUI(); })] : []), world.kind === 'country' && !world.cells.size ? B('Next: draw', () => openDraw(world), true) : B('Done', () => { keep(); world.cells.size ? showOwn(world) : setView('menu'); }, true))] }; }
+}
+function stretch(i, dir) { if (!sel) return; remember(); resize(sel, s => s.map((v, k) => i === 3 ? v * (dir > 0 ? 1.2 : 1 / 1.2) : k === i ? (dir < 0 && v <= .3 ? v - .05 : v + dir * .25) : v)); keep(); }
+function turnSel(axis) { if (!sel) return; remember(); sel.view.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, Math.PI / (axis === AY ? 12 : 4))); syncShape(sel); keep(); }
+function drawUI() {
+  const spec = uiSpec(); uiBtns = []; uiDots.clear(); uiG.visible = !!spec; if (!spec) return uiDots.done();
+  uiW = spec.w; let y = 0; const dot = (x, y, c) => uiDots.add(x, -y, 0, 0, 0, 1, .47, c);
+  for (const it of spec.items) {
+    if (it.gap && !it.row) { y += it.gap; continue; }
+    if (it.t !== undefined) { for (const l of wrap(plain(it.t), uiW / it.s)) { eachDot(l, (i, j) => uiDots.add(i * it.s, -(y + j * it.s), 0, 0, 0, 1, .47 * it.s, it.col)); y += 10 * it.s + 1; if (it.col === LIN.soft) y += 2; } continue; }
+    let x = 0; const gap = it.gap ?? 4, H = 18;
+    for (const b of it.row) {
+      if (b.lab) { if (x + textWidth(b.lab) + 40 > uiW + 2) { x = 0; y += H + 2; } eachDot(b.lab, (i, j) => dot(x + i, y + 5 + j, LIN.soft)); x += 28; continue; }
+      const tw = b.sw ? 5 : textWidth(b.l), w = b.sw ? 11 : b.w || (tw + (b.pad ?? 5) * 2 | 1), h = b.sw ? 11 : 16; if (x && x + w > uiW + 1) { x = 0; y += b.sw ? 14 : H + 1; }
+      const key = b.k || b.l, hot = key === uiHot, c = hot ? LIN.ink : b.on ? LIN.accent : b.sw ? LIN.ocean : LIN.land[1];
+      if (b.sw) { for (let i = 2; i < 9; i++) for (let j = 2; j < 9; j++) dot(x + i, y + j, b.sw); if (b.on || hot) for (let i = 0; i < 11; i += 2) { dot(x + i, y, c); dot(x + i, y + 10, c); dot(x, y + i, c); dot(x + 10, y + i, c); } }
+      else { const f = b.on || hot ? 1 : 2; for (let i = 0; i < w; i += f) { dot(x + i, y, c); dot(x + i, y + h - 1, c); } for (let j = f; j < h - 1; j += f) { dot(x, y + j, c); dot(x + w - 1, y + j, c); } const o = Math.round((w - tw) / 2); eachDot(b.l, (i, j) => dot(x + o + i, y + 4 + j, c)); }
+      uiBtns.push({ x, y, w, h, fn: b.fn, key }); x += w + (b.sw ? 3 : gap);
+    }
+    const last = it.row[it.row.length - 1]; y += last?.sw ? 15 : H + (it.gap ?? 1);
+  }
+  uiDots.done(); uiH = y; uiBack.scale.set(uiW + 8, uiH + 8, 1); uiBack.position.set(uiW / 2, -uiH / 2, 0); placeUI();
+}
+function placeUI() {
+  if (!uiG.visible) return;
+  if (renderer.xr.isPresenting) {
+    if (uiG.parent !== rig) rig.add(uiG); const g = globe.position;
+    if (view === 'build') { dotPx = Math.min(.0019, .46 / uiH); uiG.position.set(-.42, .1, -.46); uiG.rotation.y = .65; }
+    else if (view === 'earth') { dotPx = .0016; uiG.position.set(g.x - R - .12 - xrW / 2, g.y - .02, g.z + .1); uiG.rotation.y = .6; }
+    else { dotPx = Math.min(.0021, .44 / uiH); uiG.position.set(g.x + R + .045, g.y + R + .08, g.z + .03); uiG.rotation.y = -.6; }
+  } else {
+    if (uiG.parent !== camera) camera.add(uiG); const D = .3, u = 2 * D * Math.tan(camera.fov / 2 * RAD) / innerHeight, cw = innerWidth, ch = innerHeight, wide = cw / ch > 1.2; let x, y, w, h;
+    if (view === 'build') [x, y, w, h] = wide ? [cw * .02, ch * .04, cw * .28, ch * .92] : [cw * .05, ch * .5, cw * .9, ch * .48]; else [x, y, w, h] = wide ? [cw * .54, ch * .07, cw * .42, ch * .86] : [cw * .05, ch * .03, cw * .9, ch * .47];
+    dotPx = Math.min(3, w / uiW, h / uiH) * u; uiG.rotation.set(0, 0, 0); uiG.position.set((x + 2 - cw / 2) * u, (ch / 2 - y) * u, -D);
+  }
+  uiG.scale.setScalar(dotPx); uiG.updateMatrixWorld();
+}
+const btnAt = (x, y, slack = 1.5) => uiBtns.find(b => x > b.x - slack && x < b.x + b.w + slack - 1 && y > b.y - slack && y < b.y + b.h + slack - 1);
+function rayOnUI(o, d) {                             // {btn, t} when a ray meets the menu
+  if (!uiG.visible) return null; uiG.updateWorldMatrix(true, false); const a = uiG.worldToLocal(o.clone()), b = uiG.worldToLocal(o.clone().add(d)).sub(a); if (a.z <= 0 || b.z >= 0) return null;
+  const t = -a.z / b.z, x = a.x + b.x * t, y = -(a.y + b.y * t); return x > -4 && x < uiW + 4 && y > -4 && y < uiH + 4 ? { btn: btnAt(x, y), t } : null;
+}
+function heat(key) { if (uiHot !== key) { uiHot = key; drawUI(); } }
+let pressedAt = 0;
+function pressUI(b) { const t = performance.now(); if (!b || t - pressedAt < 120) return; pressedAt = t; if (!b.key.startsWith('x')) sure = null; b.fn(); }
+
+/* ── moving between the views ── */
+function setView(v) {
+  if (v !== 'build' && view === 'build') { world.shapes.forEach(undress); sel = null; showSel(); inside = false; }
+  view = v; history = []; uiHot = null; sure = null; touched = true; vYaw = vPitch = 0;
+  const xr = renderer.xr.isPresenting, b = v === 'build';
+  if (v !== 'earth') { if (mode !== 'off') { resetEarth(); info = beforeInfo; } selected = -1; earth.u.uSel.value = -1; ring.visible = false; info = xr ? XR_HELP : HELP; closePhotos(); }
+  document.body.classList.toggle('tool', v !== 'earth'); document.body.classList.toggle('building', b); document.body.classList.toggle('own', v === 'earth' && isOwn(selected));
+  bld.visible = b; globe.visible = !b; panel.visible = v === 'earth'; xrBtn.visible = xr && v === 'earth';
+  drawUI(); if (!xr) layout(); else drawPanel(false); drawButton();
+}
+function startNew(kind) { world = unpackWorld({ id: Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36), name: '', kind, c: 6, cells: '', shapes: [] }); nameText = ''; nameDone = () => { keep(); openBuild(world); }; setView('name'); }
+function askName(w) { world = w; nameText = w.name; nameDone = () => { keep(); setView('menu'); }; setView('name'); }
+function typeName(c) { if (c === null) nameText = nameText.slice(0, -1); else if (nameText.length < 24 && !(c === ' ' && /(^| )$/.test(nameText))) nameText += c; drawUI(); }
+function nameOK() { const n = nameText.trim(); if (!n) return; world.name = n; nameDone(); }
+function openDraw(w) { world = w; keep(); tool = 'paint'; setView('draw'); if (w.cells.size) faceTo(centreOf(w)); live.textContent = `Draw ${w.name} on the Earth.`; }
+function openBuild(w, enter = false) {
+  world = w; setView('build'); w.shapes.forEach(dress); orbit = { a: .6, up: .45, d: 15, x: 0, y: .6, z: 0 };
+  if (w.shapes.length) { const b = new THREE.Box3(); w.shapes.forEach(s => b.union(new THREE.Box3(V(...s.p).addScalar(-Math.max(...s.s) / 2), V(...s.p).addScalar(Math.max(...s.s) / 2)))); const c = b.getCenter(V()); Object.assign(orbit, { x: c.x, y: Math.max(.4, c.y), z: c.z, d: clamp(b.getSize(V()).length() * 2.3, 9, 70) }); }
+  bld.position.set(0, 0, 0); bld.rotation.set(0, 0, 0); bld.scale.setScalar(1); if (renderer.xr.isPresenting) setInside(enter && w.shapes.length > 0); drawUI(); live.textContent = `Building ${w.name}.`;
+}
+function setInside(on) {                             // headset: a model on an invisible table, or life-size around you
+  inside = on; bld.scale.setScalar(on ? 1 : .045); bld.quaternion.copy(rig.quaternion);
+  bld.position.copy(rig.localToWorld(on ? V(0, -1.55, -5) : V(.14, -.36, -.6))); bld.updateMatrixWorld(true);
+}
+function dropWorld(w) { if (sure !== w) { sure = w; drawUI(); return; } sure = null; world = w; setCells(new Set()); worlds.splice(worlds.indexOf(w), 1); gone.push(w.id); world = null; saveWorlds(); drawUI(); }
+function faceTo(d) { yaw = -Math.atan2(d.x, d.z); pitch = clamp(Math.asin(clamp(d.y, -1, 1)) - (renderer.xr.isPresenting ? .35 : 0), -1.4, 1.4); }
+function showOwn(w) { let c = centreOf(w), best = -2, at = c; for (const i of w.cells) { if (owner[i] !== w.n) continue; const v = V(homeN[i*3], homeN[i*3+1], homeN[i*3+2]), k = v.dot(c); if (k > best) { best = k; at = v; } } setView('earth'); faceTo(at); if (best > -2) select(at, .01, true); }
+
+/* ── building with mouse and touch ── */
+let hold = null; const screenRay = e => { ray.setFromCamera({ x: e.clientX / innerWidth * 2 - 1, y: 1 - e.clientY / innerHeight * 2 }, camera); return ray.ray; };
+function placeCamera() {
+  const o = orbit, wide = innerWidth / innerHeight > 1.2, h = 2 * o.d * Math.tan(camera.fov / 2 * RAD); camera.position.set(o.x + Math.sin(o.a) * Math.cos(o.up) * o.d, o.y + Math.sin(o.up) * o.d, o.z + Math.cos(o.a) * Math.cos(o.up) * o.d);
+  camera.lookAt(o.x, o.y, o.z); if (wide) camera.translateX(-h * camera.aspect * .14); else camera.translateY(-h * .24); camera.updateMatrixWorld();
+}
+function toolDown(e) {                               // true when a menu or building tool used this press
+  const r = screenRay(e), u = rayOnUI(r.origin, r.direction);
+  if (u) { uiHot = null; pressUI(u.btn); return true; }
+  if (view === 'draw') { const h = tool !== 'spin' && e.button === 0 && !fingers.size && hitGlobe(r.origin, r.direction); if (!h) return false; remember(); hold = { id: e.pointerId, draw: true, lastPaint: null }; canvas.setPointerCapture(e.pointerId); paintLine(hold, toGlobe(h.dir)); return true; }
+  if (view !== 'build') return false;
+  canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (fingers.size > 1) { hold = { id: -1, pinch: true }; return true; }
+  const h = e.button === 0 && rayShape(r.origin, r.direction);
+  hold = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: 0, s: h ? h.s : null, pan: e.button === 2 || e.shiftKey, q: h && h.s.view.quaternion.clone(), p0: h && h.s.view.position.clone(), s0: h && h.s.s.slice(), dx: 0, dy: 0 };
+  if (h && h.s !== sel) { sel = h.s; showSel(); drawUI(); } return true;
+}
+function toolMove(e) {
+  if (view === 'earth') return false; const r = screenRay(e);
+  if (!hold && !fingers.size) { const u = rayOnUI(r.origin, r.direction); heat(e.pointerType === 'mouse' && u?.btn ? u.btn.key : null); canvas.style.cursor = u?.btn ? 'pointer' : view === 'build' ? (!u && rayShape(r.origin, r.direction) ? 'move' : 'grab') : view === 'draw' && !u && tool !== 'spin' ? 'crosshair' : ''; if (u || view === 'build') { hover = null; return true; } }
+  if (hold?.draw) { if (e.pointerId === hold.id) { const h = hitGlobe(r.origin, r.direction); if (h) { hover = h; paintLine(hold, toGlobe(h.dir)); } else hold.lastPaint = null; } return true; }
+  if (view !== 'build') return false;
+  const f = fingers.get(e.pointerId); if (!f) return true; const dx = e.clientX - f[0], dy = e.clientY - f[1]; f[0] = e.clientX; f[1] = e.clientY;
+  if (fingers.size === 2) { const [a, b] = [...fingers.values()], l = Math.hypot(a[0]-b[0], a[1]-b[1]); if (hold.l) orbit.d = clamp(orbit.d * hold.l / l, 2, 90); hold.l = l; return true; }
+  if (!hold || hold.pinch) return true; hold.moved += Math.hypot(dx, dy); if (hold.moved < 5) return true;
+  const per = 2 * orbit.d * Math.tan(camera.fov / 2 * RAD) / innerHeight;
+  if (!hold.s) { if (hold.pan) { orbit.x -= (dx * Math.cos(orbit.a) + dy * Math.sin(orbit.a)) * per; orbit.z -= (-dx * Math.sin(orbit.a) + dy * Math.cos(orbit.a)) * per; } else { orbit.a -= dx * .008; orbit.up = clamp(orbit.up + dy * .008, .03, 1.5); } return true; }
+  const s = hold.s, g = s.view; if (!hold.saved) { remember(); hold.saved = true; } hold.dx += dx; hold.dy += dy;
+  if (editTool === 'move') {                         // slides over the ground and stacks on top of other shapes
+    const h = rayShape(r.origin, r.direction, s), fl = rayFloor(r.origin, r.direction); let p = null, n = AY;
+    if (h) { p = bld.worldToLocal(h.p.clone()); n = h.n; } else if (fl && fl.length() < 60) p = fl; if (!p) return true;
+    p.addScaledVector(n, reachOf(s, n)); for (const k of ['x', 'y', 'z']) if (Math.abs(n[k]) < .5) p[k] = Math.round(p[k] * 4) / 4; if (n.y < .5) p.y = Math.max(p.y, reachOf(s, AY)); g.position.copy(p);
+  } else if (editTool === 'lift') g.position.y = Math.round((hold.p0.y - hold.dy * per) * 10) / 10;
+  else if (editTool === 'turn') { const st = Math.PI / 12, side = Math.abs(Math.cos(orbit.a)) > .707 ? AX.clone().multiplyScalar(Math.sign(Math.cos(orbit.a))) : V(0, 0, -Math.sign(Math.sin(orbit.a))); g.quaternion.setFromAxisAngle(AY, Math.round(hold.dx * .012 / st) * st).multiply(new THREE.Quaternion().setFromAxisAngle(side, Math.round(hold.dy * .012 / st) * st)).multiply(hold.q); }
+  else { const k = Math.exp((hold.dx - hold.dy) * .006); g.position.copy(hold.p0); s.s = hold.s0.slice(); resize(s, a => a.map(v => Math.round(v * k * 20) / 20)); return true; }
+  syncShape(s); return true;
+}
+function toolUp(e) {
+  if (hold?.draw && e.pointerId === hold.id) { hold = null; keep(); drawUI(); return true; }
+  if (view !== 'build') return false; fingers.delete(e.pointerId); if (hold?.saved) { syncShape(hold.s); keep(); } else if (hold && !hold.pinch && !hold.s && hold.moved < 5 && sel) { sel = null; showSel(); drawUI(); }
+  if (!fingers.size) hold = null; return true;
+}
+addEventListener('keydown', e => {
+  if (view === 'earth' || e.ctrlKey && e.key !== 'z' && e.key !== 'd' || e.altKey) return; const mod = e.ctrlKey || e.metaKey, onButton = document.activeElement?.closest?.('#bar');
+  if (view === 'name') { if (e.key === 'Enter') { if (onButton) return; nameOK(); } else if (e.key === 'Backspace') typeName(null); else if (e.key === 'Escape') setView('menu'); else if (e.key.length === 1 && !mod && !onButton && FONT[plain(e.key).charCodeAt(0) - 32]) typeName(plain(e.key).slice(0, 1)); else return; }
+  else if (mod && e.key === 'z') undo(); else if (view === 'build' && mod && e.key === 'd') copySel(); else if (view === 'build' && (e.key === 'Delete' || e.key === 'Backspace')) removeSel();
+  else if (e.key === 'Escape') { if (view === 'build' && sel) { sel = null; showSel(); drawUI(); } else setView(view === 'menu' ? 'earth' : 'menu'); } else return;
+  e.preventDefault();
+});
+canvas.addEventListener('contextmenu', e => { if (view !== 'earth') e.preventDefault(); });
+
+/* ── building with hands and controllers ── */
+const poseMat = pose => new THREE.Matrix4().compose(V(pose.position.x, pose.position.y, pose.position.z), new THREE.Quaternion(pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w), V(1, 1, 1));
+function handMat(frame, src, far) { const ref = renderer.xr.getReferenceSpace(), p = frame.getPose(!far && src.gripSpace || src.targetRaySpace, ref); return p && poseMat(p.transform); }
+function toolSelect(e, s, p) {                       // pinch or trigger pressed
+  const u = !(s.uiGap < .06) && rayOnUI(p.o, p.d); if (u) { pressUI(u.btn); return true; }
+  if (view === 'draw' && tool !== 'spin') { const h = hitGlobe(p.o, p.d); if (!h) return false; remember(); s.paint = true; s.lastPaint = null; return true; }
+  if (view !== 'build') return view !== 'earth' && !globe.visible;
+  let hit = null, far = true;
+  if (s.tip) for (const x of world.shapes) { const q = x.view.worldToLocal(s.tip.clone()), k = .02 / bld.scale.x; if (Math.abs(q.x) < x.s[0]/2 + k && Math.abs(q.y) < x.s[1]/2 + k && Math.abs(q.z) < x.s[2]/2 + k) { hit = x; far = false; break; } }
+  if (!hit) hit = rayShape(p.o, p.d)?.s; const m = handMat(e.frame, e.inputSource, far); if (!m) return true;
+  s.grab = { s: hit, far, m0: m, last: V().setFromMatrixPosition(m), saved: false };
+  if (hit) { s.grab.off = m.clone().invert().multiply(hit.view.matrixWorld); if (sel !== hit) { sel = hit; showSel(); drawUI(); } } return true;
+}
+function toolRelease(s) {
+  if (s.paint) { s.paint = false; keep(); drawUI(); }
+  const g = s.grab; s.grab = null; if (!g?.saved || !g.s?.view) return; const v = g.s.view;
+  for (const a of axesOf(v.quaternion)) for (const sg of [1, -1]) { const d = a.clone().multiplyScalar(sg); if (d.y > Math.cos(14 * RAD)) v.quaternion.premultiply(new THREE.Quaternion().setFromUnitVectors(d, AY)); }   // nearly straight becomes straight
+  const low = v.position.y - reachOf(g.s, AY); if (low < .12) v.position.y -= low; syncShape(g.s); keep();
+}
+function toolTip(s, tip, dt) {                       // fingertip on the menu
+  s.tip = tip?.p || null; if (!tip || !uiG.visible) { s.uiZ = -1; s.uiGap = 9; return; }
+  const q = uiG.worldToLocal(tip.p.clone()), z = q.z * dotPx - tip.r * .6, over = q.x > -4 && q.x < uiW + 4 && -q.y > -4 && -q.y < uiH + 4, b = over && btnAt(q.x, -q.y, 2);
+  s.uiGap = over ? Math.abs(z) : 9; if (b && z < .05 && z > -.03) s.hot = b.key; if (b && z < 0 && z > -.04 && s.uiZ >= 0) pressUI(b); s.uiZ = z;
+}
+function toolStep(frame, src, s, p, dt) {            // every frame for each hand or controller; true when it used the ray
+  if (p && s.paint) { const h = hitGlobe(p.o, p.d); if (h) paintLine(s, toGlobe(h.dir)); else s.lastPaint = null; }
+  const u = p && src.targetRayMode === 'tracked-pointer' && !(s.uiGap < .06) && !s.grab && !s.paint && rayOnUI(p.o, p.d); if (u) { if (u.btn) s.hot = u.btn.key; drawRay(p.o, p.d, u.t); }
+  if (view !== 'build') return !!u;
+  const a = src.gamepad?.axes || [], x = Math.abs(a[2]) > .15 ? a[2] : 0, y = Math.abs(a[3]) > .15 ? a[3] : 0;
+  if (x || y) { if (inside) { const f = p ? V(p.d.x, 0, p.d.z).normalize() : V(0, 0, -1); bld.position.addScaledVector(f, y * dt * 2.4).addScaledVector(V(-f.z, 0, f.x), -x * dt * 2.4); } else { bld.rotateY(x * dt * 1.6); bld.scale.setScalar(clamp(bld.scale.x * Math.exp(-y * dt), .015, .3)); } }
+  if (p && !u && !s.grab && src.targetRayMode === 'tracked-pointer') { const h = rayShape(p.o, p.d); if (h || !src.hand) drawRay(p.o, p.d, h ? h.t : .7); }
+  return true;
+}
+function toolHands(frame, list) {                    // move, turn and scale whatever is being held
+  const held = list.filter(([, s]) => s.grab).map(([src, s]) => ({ g: s.grab, m: handMat(frame, src, s.grab.far) })).filter(h => h.m); held.forEach(h => h.p = V().setFromMatrixPosition(h.m));
+  const first = held.find(h => h.g.s && h.g.s.view); bld.updateMatrixWorld(true);
+  if (first) {
+    const { g, m, p } = first, s = g.s, now = V().setFromMatrixPosition(m.clone().multiply(g.off)); g.from ||= now.clone(); if (!g.saved && now.distanceTo(g.from) < .008 && !(held.length > 1)) return; if (!g.saved) { remember(); g.saved = true; }
+    const other = held.find(h => h !== first), local = bld.matrixWorld.clone().invert().multiply(m).multiply(g.off), pos = V(), q = new THREE.Quaternion(); local.decompose(pos, q, V());
+    if (other) { const d = p.distanceTo(other.p); if (!g.d0) { g.d0 = d; g.s0 = s.s.slice(); } const k = d / Math.max(.03, g.d0); s.s = g.s0.map(v => clamp(v * k, .1, 30)); if (Math.abs(k - (g.k || 1)) > .03) { g.k = k; dress(s); showSel(); } } else g.d0 = 0;
+    s.view.position.copy(pos); s.view.quaternion.copy(q); syncShape(s);
+  } else if (held.length === 1) { const { g, p } = held[0]; bld.position.addScaledVector(p.clone().sub(g.last), inside ? 4 : 1); if (inside) bld.position.y -= (p.y - g.last.y) * 4; g.last.copy(p); }
+  else if (held.length > 1) { const [a, b] = held, was = a.g.last.clone().sub(b.g.last), is = a.p.clone().sub(b.p), mid0 = a.g.last.clone().add(b.g.last).multiplyScalar(.5), mid = a.p.clone().add(b.p).multiplyScalar(.5), k = inside ? 1 : clamp(bld.scale.x * is.length() / Math.max(.02, was.length()), .015, .3) / bld.scale.x, turn = Math.atan2(is.x, is.z) - Math.atan2(was.x, was.z);
+    bld.position.sub(mid0).applyAxisAngle(AY, turn).multiplyScalar(k).add(mid); bld.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(AY, turn)); bld.scale.multiplyScalar(k); a.g.last.copy(a.p); b.g.last.copy(b.p); }
+}
+
 /* ───────── Loop ───────── */
 let prev = 0;
 renderer.setAnimationLoop((now, frame) => {
@@ -1053,7 +1500,8 @@ renderer.setAnimationLoop((now, frame) => {
       ray.setFromCamera({ x: cursor[0] / innerWidth * 2 - 1, y: 1 - cursor[1] / innerHeight * 2 }, camera);
       hitWithRay(globe.worldToLocal(ray.ray.origin.clone()), ray.ray.direction.clone().transformDirection(globe.matrixWorld.clone().invert()), mouseMem, dt);
     }
-    const k = 1 - Math.exp(-dt * 7); gx += (tx - gx) * k; gy += (ty - gy) * k; dist += (tdist - dist) * k; camera.position.z = dist;
+    const k = 1 - Math.exp(-dt * 7); gx += (tx - gx) * k; gy += (ty - gy) * k; dist += (tdist - dist) * k;
+    if (view === 'build') placeCamera(); else { camera.position.set(0, 0, dist); camera.quaternion.identity(); }
     globe.position.set(gx, gy, 0);
   }
   if (mode === 'on') vYaw = vPitch = 0;
@@ -1061,14 +1509,15 @@ renderer.setAnimationLoop((now, frame) => {
     if (!touched && !calm.matches) yaw += dt * .1;
     spin(vYaw * dt, vPitch * dt); const k = Math.exp(-dt * 2.2); vYaw *= k; vPitch *= k;
   }
+  if (earthDirty) { earthDirty = false; for (const k of ['iPos', 'iCol', 'iSize', 'iId']) ea[k].needsUpdate = true; }
   applyGlobe();
   if (mode === 'on') stepCollapse(dt); else if (mode === 'rebuild') stepRebuild(dt);
   stepGallery(dt);
   panel.u.uTime.value += dt; earth.u.uRipple.value.w += dt * 1.1;
   renderer.render(scene, camera);
 });
-layout(true); checkXR();
-window.plusEarth = { get state() { return { photos: [G3.msg, G3.items.length, G3.items.filter(i => i.ready).length, +G3.scroll.toFixed(3), +maxScroll().toFixed(3)], wall: gal.localToWorld(V(G3.iw * .5, -G3.h * .5, 0)).toArray(), bar: gal.localToWorld(V(G3.w - G3.bar * 1.5, -G3.thumbH / 2, 0)).toArray(), cam: camera.position.z, mode, left: 1 - broken / N, btn: xrBtn.getWorldPosition(V()).toArray(), yaw, pitch, R, selected, title: info.title, globe: globe.getWorldPosition(V()).toArray(), tris: renderer.info.render.triangles }; } };
+loadWorlds(); drawUI(); layout(true); checkXR();
+window.plusEarth = { get state() { return { view, tool, ui: Object.fromEntries(uiBtns.map(b => [b.key, uiG.localToWorld(V(b.x + b.w / 2, -b.y - b.h / 2, 0)).toArray()])), worlds: worlds.map(w => [w.name, w.kind, w.cells.size, w.shapes.length]), shape: sel && [sel.t, sel.p, sel.s, sel.q.map(r3)], selScr: sel?.view && (v => [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight])(sel.view.getWorldPosition(V()).project(camera)), selAt: sel?.view && sel.view.getWorldPosition(V()).toArray(), inside, scr: k => { const b = uiBtns.find(b => b.key === k); return b && uiG.localToWorld(V(b.x + b.w / 2, -b.y - b.h / 2, 0)).project(camera).toArray(); }, photos: [G3.msg, G3.items.length, G3.items.filter(i => i.ready).length, +G3.scroll.toFixed(3), +maxScroll().toFixed(3)], wall: gal.localToWorld(V(G3.iw * .5, -G3.h * .5, 0)).toArray(), bar: gal.localToWorld(V(G3.w - G3.bar * 1.5, -G3.thumbH / 2, 0)).toArray(), cam: camera.position.z, mode, left: 1 - broken / N, btn: xrBtn.getWorldPosition(V()).toArray(), yaw, pitch, R, selected, title: info.title, globe: globe.getWorldPosition(V()).toArray(), tris: renderer.info.render.triangles }; } };
 </script>
 </body>
 </html>
